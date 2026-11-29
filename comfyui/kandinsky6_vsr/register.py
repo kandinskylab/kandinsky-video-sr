@@ -105,12 +105,18 @@ def _sr_detector(current):
     return detect_unet_config
 
 
+def _is_sr_model(model):
+    """Whether ``model`` is this pack's SR DiT: other Kandinsky 6 DiTs (text-to-video) also have ``n_grid``."""
+    model_config = getattr(model.model, "model_config", None)
+    return getattr(model_config, "unet_config", {}).get("image_model") == SR_IMAGE_MODEL
+
+
 def _bundle_aware_loader(current):
     """``Load Diffusion Model`` knows only the weights path: read the SR sampling settings beside it."""
 
     def load_diffusion_model(unet_path, *args, **kwargs):
         model = current(unet_path, *args, **kwargs)
-        if hasattr(model.model.diffusion_model, "n_grid"):
+        if _is_sr_model(model):
             attach_bundle_sampling(model, unet_path)
         return model
 
