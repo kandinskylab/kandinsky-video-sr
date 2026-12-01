@@ -41,6 +41,7 @@ For image enhancement and upscaling, see **Kandinsky ImageSR 2.0**.
 
 ## 📰 News
 
+- 2026/12/01: Released the **GGUF Q8_0** transformer of VSR 2.0 — [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF): a 1.52 GB transformer file instead of 3.19 GB, see [GGUF Q8_0](#gguf-q8_0).
 - 2026/11/26: Released **Kandinsky 6.0 VSR 2.0** — [Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers): more natural generation and a noticeably cleaner x4 upscale (SD → 2K).
 - 2026/10/23: Kandinsky 6.0 and Kandinsky 6.0 VSR are available in 🧨 [Diffusers v0.42.0](https://github.com/huggingface/diffusers/releases/tag/v0.42.0) (`Kandinsky6TI2VAPipeline`, `Kandinsky6SRPipeline`, `PiflowScheduler`).
 - 2026/10/06: We open-sourced [**Kandinsky 6.0**](https://github.com/kandinskylab/kandinsky-6) and **Kandinsky 6.0 Video Super-Resolution**, together with the [technical report](https://arxiv.org/abs/2610.05608).
@@ -85,6 +86,25 @@ export_to_video(output.frames[0], "lq_sr.mp4", fps=24)
 ```
 
 The Diffusers pipeline is video-only; mux the source audio back in if you need it. A step-by-step version is in `notebooks/sr_inference_example_diffusers.ipynb`. See the [Diffusers Kandinsky 6 docs](https://huggingface.co/docs/diffusers/main/en/api/pipelines/kandinsky6#video-super-resolution) for details.
+
+#### GGUF Q8_0
+
+[Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) stores the linear weights of the transformer blocks in Q8_0. Its transformer file takes 1.52 GB instead of 3.19 GB. The repository also includes the bf16 VAE and latent upscalers. Diffusers can't load this GGUF on its own, because `Kandinsky6SRTransformer3DModel` has no `from_single_file`. Use the loader from this package, which returns a regular `Kandinsky6SRPipeline`:
+
+```bash
+pip install "kandinsky-6-sr[gguf] @ git+https://github.com/kandinskylab/kandinsky-6-sr"
+```
+
+```python
+from huggingface_hub import hf_hub_download
+from kandinsky_sr.gguf import load_gguf_pipeline
+
+repo = "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF"
+pipe = load_gguf_pipeline(repo, hf_hub_download(repo, "Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf"))
+# then as above: offload, flex attention, compile, num_inference_steps=2
+```
+
+On an H100 the speed is the same as bf16. The output matches bf16 at 52.5 dB PSNR at x2 and 53.8 dB at x4; two bf16 runs agree at 53.5 dB. Peak VRAM drops only by the 1.2 GiB of transformer weights, because the KVAE decode sets the peak. With model CPU offload the peak doesn't change. The [model card](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) has the measurements. A step-by-step version is in `notebooks/sr_inference_example_gguf.ipynb`. To export a bundle yourself, run `python -m kandinsky_sr.gguf.export --source <bundle-dir> --output <name>.gguf`.
 
 The model also runs in [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/api/vllm_omni/diffusion/models/kandinsky6_sr/), [SGLang](https://docs.sglang.io/cookbook/diffusion/Kandinsky/Kandinsky6-SR) and [FastVideo](https://haoailab.com/FastVideo/inference/kandinsky6_sr/).
 
