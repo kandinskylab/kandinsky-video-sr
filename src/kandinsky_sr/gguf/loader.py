@@ -17,6 +17,7 @@ from accelerate import init_empty_weights
 from diffusers import Kandinsky6SRPipeline, Kandinsky6SRTransformer3DModel
 from diffusers.models.model_loading_utils import load_gguf_checkpoint
 from diffusers.quantizers.gguf.utils import GGUFLinear, GGUFParameter
+from loguru import logger
 from torch import nn
 
 from kandinsky_sr.gguf.layout import (
@@ -26,6 +27,7 @@ from kandinsky_sr.gguf.layout import (
     keeps_fp32,
     transformer_config_json,
 )
+from kandinsky_sr.pipeline.diffusers_upscaler import drop_unused_upscaler_modules
 
 COMPUTE_DTYPE = torch.bfloat16
 
@@ -109,7 +111,9 @@ def load_gguf_pipeline(model: str | Path, weights: str | Path) -> Kandinsky6SRPi
     """The bf16 ``Kandinsky6SRPipeline`` of the bundle ``model`` with the GGUF transformer from ``weights``.
 
     The VAE, the latent upscaler and the scheduler come from ``model``; only the
-    transformer is replaced. The pipeline stays on the CPU like ``from_pretrained``.
+    transformer is replaced. The latent-upscaler modules that no scale runs are
+    dropped (see :func:`kandinsky_sr.pipeline.diffusers_upscaler.drop_unused_upscaler_modules`).
+    The pipeline stays on the CPU like ``from_pretrained``.
 
     Args:
         model: Hugging Face repo id or local path of the Diffusers bundle.
@@ -119,4 +123,7 @@ def load_gguf_pipeline(model: str | Path, weights: str | Path) -> Kandinsky6SRPi
         The pipeline, ready for ``.to("cuda")`` or ``enable_model_cpu_offload()``.
     """
     transformer = load_gguf_transformer(model, weights)
-    return Kandinsky6SRPipeline.from_pretrained(model, transformer=transformer, dtype=COMPUTE_DTYPE)
+    pipeline = Kandinsky6SRPipeline.from_pretrained(model, transformer=transformer, dtype=COMPUTE_DTYPE)
+    dropped = drop_unused_upscaler_modules(pipeline.latent_upscaler)
+    logger.info("Dropped {} latent-upscaler modules that forward never calls", len(dropped))
+    return pipeline
