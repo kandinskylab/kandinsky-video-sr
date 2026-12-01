@@ -32,6 +32,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# GGUF Q8_0 transformer: export and loading (kandinsky_sr.gguf).
+gguf = [
+    "gguf>=0.19.0,<1",
+]
 # FlashAttention-2 for the dense-flash self-attention and text cross-attention
 # paths (built from source, needs nvcc). Used when flash-attn-4 cannot be
 # installed: NABLA then stays on the block-64 flex kernel.
@@ -73,6 +77,7 @@ kandy-sr = "kandinsky_sr.cli:main"
 # Checkout-only Git dependency; excluded from published wheel requirements.
 magi = ["magi_compiler ; sys_platform == 'linux'"]
 dev = [
+    "gguf>=0.19.0,<1",
     "mypy>=2.3.0",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
