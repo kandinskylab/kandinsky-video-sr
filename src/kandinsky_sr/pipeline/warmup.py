@@ -47,8 +47,11 @@ def silence_symbolic_shape_warnings() -> None:
 def strip_log_for_sparsity() -> None:
     """Remove the ``log_for_sparsity`` wrapper from ``attention_flex`` if present."""
     cls = MultiheadSelfAttention
-    if hasattr(cls.attention_flex, "__wrapped__"):
-        cls.attention_flex = cls.attention_flex.__wrapped__  # type: ignore[method-assign]
+    fn = cls.attention_flex
+    if getattr(fn, "_torchdynamo_disable", False):
+        logger.info("Preserving torch.compiler.disable wrapper on attention_flex")
+    elif hasattr(fn, "__wrapped__"):
+        cls.attention_flex = fn.__wrapped__  # type: ignore[method-assign]
         logger.info("Stripped log_for_sparsity wrapper from attention_flex")
 
 

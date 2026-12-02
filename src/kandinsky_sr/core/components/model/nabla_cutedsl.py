@@ -13,6 +13,12 @@ this path. The factory does that when ``sr.nabla`` is ``cutedsl``.
 from __future__ import annotations
 
 import importlib.util
+import os
+import sys
+from functools import cache
+from pathlib import Path
+from threading import Lock
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -210,13 +216,18 @@ def nabla_topcdf(  # noqa: PLR0913 — document lengths ride with the mask knobs
     return mask
 
 
-def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMask:
-    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask."""
+def _pack_kv_blocks(mask: Tensor) -> tuple[Tensor, Tensor]:
+    """Pack each query row as a count and an ascending list of key block indices."""
     counts = mask.sum(dim=-1).to(torch.int32)
     columns = mask.shape[-1]
-    index = torch.arange(columns, device=mask.device).view(1, 1, 1, columns).expand_as(mask)
+    index = torch.arange(columns, device=mask.device, dtype=torch.int32)
     filled = index.masked_fill(~mask, columns)
-    indices = filled.gather(-1, filled.argsort(-1)).to(torch.int32)
+    return counts, filled.sort(dim=-1).values
+
+
+def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMask:
+    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask."""
+    counts, indices = _pack_kv_blocks(mask)
     return BlockMask.from_kv_blocks(counts, indices, BLOCK_SIZE=block_size, mask_mod=None)
 
 
@@ -248,6 +259,93 @@ def _sta_window(sparse_params: dict[str, Any]) -> tuple[int, int, int] | None:
     return (int(sparse_params["wT"]), int(sparse_params["wH"]), int(sparse_params["wW"]))
 
 
+_FA4_MODULE_NAME = "flash_attn_4_sm120_sncbl"
+_FA4_SM120_CAPABILITY = (12, 0)
+_FA4_SMALL_HEAD_DIM = 64
+_FA4_IMPORT_LOCK = Lock()
+
+
+@cache
+def _load_fa4_module(package_dir: str) -> ModuleType:
+    path = Path(package_dir).expanduser().resolve()
+    init_file = path / "__init__.py"
+    with _FA4_IMPORT_LOCK:
+        existing = sys.modules.get(_FA4_MODULE_NAME)
+        if existing is not None:
+            if existing.__file__ != str(init_file):
+                raise ImportError("FA4 SM120 is already loaded from a different package directory")
+            return existing
+        if not init_file.is_file():
+            raise ImportError(f"FA4 SM120 package not found: {init_file}")
+        spec = importlib.util.spec_from_file_location(
+            _FA4_MODULE_NAME, init_file, submodule_search_locations=[str(path)]
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load FA4 SM120 package: {init_file}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[_FA4_MODULE_NAME] = module
+        try:
+            spec.loader.exec_module(module)
+            if not callable(getattr(module, "flash_attn_func", None)):
+                raise ImportError(f"FA4 SM120 package is missing flash_attn_func: {init_file}")
+        except BaseException:
+            for name in tuple(sys.modules):
+                if name == _FA4_MODULE_NAME or name.startswith(f"{_FA4_MODULE_NAME}."):
+                    sys.modules.pop(name, None)
+            raise
+        logger.info("SR NABLA: direct FA4 SM120 block-sparse attention")
+        return module
+
+
+@torch.compiler.disable  # the mask construction and FA4 JIT run outside Dynamo
+def _attention_fa4_sm120(  # noqa: PLR0913
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    sparse_params: dict[str, Any],
+    package_dir: str,
+    *,
+    return_sparsity: bool,
+) -> Tensor | tuple[Tensor, float]:
+    """Run the existing NABLA mask through the SM120 block-sparse FA4 kernel."""
+    query = query.unsqueeze(0).contiguous()
+    key = key.unsqueeze(0).contiguous()
+    value = value.unsqueeze(0).contiguous()
+    frames, height, width = sparse_params["visual_shape"]
+    mask = nabla_topcdf(
+        query.transpose(1, 2).contiguous(),
+        key.transpose(1, 2).contiguous(),
+        (int(frames), int(height), int(width)),
+        float(sparse_params["P"]),
+        _sta_window(sparse_params),
+        sparse_params["visual_seqlens"],
+    )
+    # The SM120 kernel uses a smaller KV tile for larger head dimensions.
+    tile_n = ATTN_BLOCK if query.shape[-1] <= _FA4_SMALL_HEAD_DIM else ATTN_BLOCK // 2
+    counts, indices = _pack_kv_blocks(mask.repeat_interleave(ATTN_BLOCK // tile_n, dim=-1))
+    # The external FA4 package selects its kernel from the current CUDA device.
+    with torch.cuda.device(query.device):
+        fa4 = _load_fa4_module(package_dir)
+        result = fa4.flash_attn_func(
+            query,
+            key,
+            value,
+            causal=False,
+            dropout_p=0.0,
+            num_splits=1,
+            mask_block_cnt=counts.contiguous(),
+            mask_block_idx=indices.contiguous(),
+            block_size=(ATTN_BLOCK, tile_n),
+        )
+    out = result[0] if isinstance(result, (tuple, list)) else result
+    out = out.squeeze(0).contiguous().flatten(-2, -1)
+    if return_sparsity:
+        density = mask.count_nonzero().item() / mask.numel()
+        docs = sparse_params["visual_seqlens"].shape[0] - 1
+        return out, 100.0 * (1.0 - density * docs)
+    return out
+
+
 def attention_flex_cutedsl(  # noqa: PLR0913
     self: Any,
     query: Tensor,
@@ -257,13 +355,17 @@ def attention_flex_cutedsl(  # noqa: PLR0913
     *,
     return_sparsity: bool = False,
 ) -> Tensor | tuple[Tensor, float]:
-    """Drop-in ``attention_flex``: top-cdf at block 128, FlexAttention CuteDSL."""
+    """Drop-in ``attention_flex`` with 128-token NABLA masks."""
     if sparse_params is None:
         raise ValueError("CuteDSL NABLA requires sparse_params")
     if sparse_params["attention_type"] != "nabla":
         raise ValueError(f"CuteDSL NABLA supports attention_type 'nabla', got {sparse_params['attention_type']!r}")
     if self.cached_k is not None:
         raise NotImplementedError("KV-cache on the flex/NABLA path is out of scope")
+
+    package_dir = os.getenv("FA4_SM120_PACKAGE_DIR")
+    if package_dir and query.is_cuda and torch.cuda.get_device_capability(query.device) == _FA4_SM120_CAPABILITY:
+        return _attention_fa4_sm120(query, key, value, sparse_params, package_dir, return_sparsity=return_sparsity)
 
     query = query.unsqueeze(0).transpose(1, 2).contiguous()
     key = key.unsqueeze(0).transpose(1, 2).contiguous()

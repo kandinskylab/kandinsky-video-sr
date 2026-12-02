@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
 import torch
 
 from kandinsky_sr.core.components.model import nabla_cutedsl
@@ -142,3 +146,59 @@ def test_install_points_sr_attention_at_cutedsl() -> None:
     finally:
         MultiheadSelfAttention.attention_flex = original
         install_nabla_cutedsl.done = False  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(("head_dim", "tile_n"), [(64, 128), (128, 64)])
+def test_fa4_packs_nabla_blocks_and_preserves_output_layout(monkeypatch, head_dim, tile_n) -> None:
+    torch.manual_seed(0)
+    query, key, value = torch.randn(3, 512, 2, head_dim)
+    seqlens = torch.tensor([0, 1, 2], dtype=torch.int32)
+    sparse_params = {
+        "visual_shape": (2, 16, 16),
+        "P": 0.8,
+        "add_sta": False,
+        "visual_seqlens": seqlens,
+    }
+    mask = nabla_topcdf(
+        query.transpose(0, 1).unsqueeze(0),
+        key.transpose(0, 1).unsqueeze(0),
+        (2, 16, 16),
+        sta=None,
+        seqlens=seqlens,
+    )
+
+    def fake_fa4(q, k, v, **kwargs):
+        assert kwargs["block_size"] == (ATTN_BLOCK, tile_n)
+        for actual, expected in zip((q, k, v), (query, key, value), strict=True):
+            torch.testing.assert_close(actual, expected.unsqueeze(0))
+        counts, indices = kwargs["mask_block_cnt"], kwargs["mask_block_idx"]
+        assert counts.dtype == indices.dtype == torch.int32
+        assert counts.is_contiguous() and indices.is_contiguous()
+        expected = mask.repeat_interleave(ATTN_BLOCK // tile_n, dim=-1)
+        columns = indices.shape[-1]
+        valid = torch.arange(columns) < counts.unsqueeze(-1)
+        assert torch.equal(indices < columns, valid)
+        packed_mask = torch.zeros((*indices.shape[:-1], columns + 1), dtype=torch.bool)
+        packed_mask.scatter_(-1, indices.to(torch.int64), True)
+        assert torch.equal(packed_mask[..., :columns], expected)
+        return v, None
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(nabla_cutedsl, "_load_fa4_module", lambda _: SimpleNamespace(flash_attn_func=fake_fa4))
+    out, sparsity = nabla_cutedsl._attention_fa4_sm120(
+        query, key, value, sparse_params, "test-package", return_sparsity=True
+    )
+    torch.testing.assert_close(out, value.flatten(-2))
+    assert sparsity == pytest.approx(100.0 * (1.0 - 2 * mask.float().mean().item()))
+
+
+def test_warmup_preserves_dynamo_disabled_attention(monkeypatch) -> None:
+    from kandinsky_sr.pipeline import warmup  # noqa: PLC0415
+
+    def attention() -> None:
+        pass
+
+    disabled = torch.compiler.disable(attention)
+    monkeypatch.setattr(warmup.MultiheadSelfAttention, "attention_flex", disabled)
+    warmup.strip_log_for_sparsity()
+    assert warmup.MultiheadSelfAttention.attention_flex is disabled

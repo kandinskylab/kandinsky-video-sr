@@ -109,6 +109,8 @@ pip install "kandinsky-6-sr[flash] @ git+https://github.com/kandinskylab/kandins
 
 In a checkout, `just setup` does the same: it installs flash-attn-4 (the `flash4-cu13` extra on CUDA 13) and falls back to flash-attn 2 when that install fails.
 
+On SM120 GPUs (compute capability 12.0), `nabla: cutedsl` can also use the direct block-sparse kernel from [Second Nature Computing's FA4 SM120 build](https://huggingface.co/SecondNatureComputing/flash-attn-4-sm120). Set `FA4_SM120_PACKAGE_DIR` to the compatible checkout's `build/torch-cuda` directory alongside the standard `flash4` or `flash4-cu13` install. The checkout must work with your installed NVIDIA CUTLASS DSL version. When the variable is unset, CuteDSL uses the standard FlexAttention path.
+
 With the MagiCompiler KVAE backend (`vae_backend: magi`, Linux with NVIDIA CUDA):
 
 The `[magi]` extra installs the supporting dependencies. MagiCompiler itself is
