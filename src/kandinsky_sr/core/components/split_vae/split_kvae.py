@@ -656,7 +656,10 @@ def read_kvae_state(path: str) -> Dict[str, Tensor]:
 
 
 def _check_fitted_temporal(fitted_path: Path, source: Dict[str, Tensor], prefix: str) -> None:
-    """Reject a checkpoint whose temporal kernels were not the ones these assets were fit to."""
+    """Reject a checkpoint whose temporal kernels were not the ones these assets were fit to.
+
+    The kernels may be stored as fit (float32) or cast to bfloat16, as in a bf16 VAE release.
+    """
     metadata_path = fitted_path.with_suffix(".json")
     if not metadata_path.is_file():
         raise FileNotFoundError(f"Fitted temporal weights have no checksum sidecar: {metadata_path}")
@@ -665,7 +668,8 @@ def _check_fitted_temporal(fitted_path: Path, source: Dict[str, Tensor], prefix:
         digest.update(key.removeprefix(prefix).encode())
         digest.update(source[key].detach().contiguous().view(torch.uint8).numpy().tobytes())
     metadata = json.loads(metadata_path.read_text())
-    if metadata["source_weights_sha256"] != digest.hexdigest():
+    accepted = {metadata["source_weights_sha256"], metadata.get("source_weights_bf16_sha256")}
+    if digest.hexdigest() not in accepted:
         raise ValueError(f"Fitted temporal weights do not match checkpoint: {fitted_path}")
 
 
