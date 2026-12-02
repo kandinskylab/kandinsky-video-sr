@@ -30,6 +30,7 @@ from loguru import logger
 
 from kandinsky_sr.pipeline.diffusers_bundle import (
     COMPONENTS,
+    GGUF_SUFFIX,
     LATENT_UPSCALER,
     MODEL_INDEX,
     SCHEDULER,
@@ -46,9 +47,10 @@ from kandinsky_sr.pipeline.kvae_sidecar import KvaeArchitecture, write_kvae_side
 HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-# Files of a bundle repo each component needs: the DiT also takes its sampler settings.
+# Files of a bundle repo each component needs: the DiT also takes its sampler
+# settings, and a GGUF bundle keeps its weights at the root.
 COMPONENT_FILE_PATTERNS = {
-    TRANSFORMER: (f"{TRANSFORMER}/*", f"{SCHEDULER}/*"),
+    TRANSFORMER: (f"{TRANSFORMER}/*", f"{SCHEDULER}/*", f"*{GGUF_SUFFIX}"),
     VAE: (f"{VAE}/*",),
     LATENT_UPSCALER: (f"{LATENT_UPSCALER}/*",),
 }

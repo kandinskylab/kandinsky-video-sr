@@ -906,6 +906,7 @@ dependencies = [
     { name = "cyclopts" },
     { name = "diffusers" },
     { name = "einops" },
+    { name = "gguf" },
     { name = "huggingface-hub" },
     { name = "loguru" },
     { name = "numpy" },
@@ -935,9 +936,6 @@ flash4-cu13 = [
     { name = "torch", version = "2.11.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'darwin' and extra != 'extra-14-kandinsky-6-sr-flash' and extra != 'extra-14-kandinsky-6-sr-flash4') or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4') or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13') or (extra == 'extra-14-kandinsky-6-sr-flash4' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13')" },
     { name = "torch", version = "2.11.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "(sys_platform != 'darwin' and extra != 'extra-14-kandinsky-6-sr-flash' and extra != 'extra-14-kandinsky-6-sr-flash4') or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4') or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13') or (extra == 'extra-14-kandinsky-6-sr-flash4' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13')" },
 ]
-gguf = [
-    { name = "gguf" },
-]
 magi = [
     { name = "cuda-python", marker = "sys_platform == 'linux' or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4') or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13') or (extra == 'extra-14-kandinsky-6-sr-flash4' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13')" },
     { name = "depyf", marker = "sys_platform == 'linux' or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4') or (extra == 'extra-14-kandinsky-6-sr-flash' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13') or (extra == 'extra-14-kandinsky-6-sr-flash4' and extra == 'extra-14-kandinsky-6-sr-flash4-cu13')" },
@@ -948,7 +946,6 @@ magi = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "gguf" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -970,7 +967,7 @@ requires-dist = [
     { name = "flash-attn", marker = "extra == 'flash'", specifier = ">=2.0.0" },
     { name = "flash-attn-4", marker = "extra == 'flash4'", specifier = ">=4.0.0b25" },
     { name = "flash-attn-4", extras = ["cu13"], marker = "extra == 'flash4-cu13'", specifier = ">=4.0.0b25" },
-    { name = "gguf", marker = "extra == 'gguf'", specifier = ">=0.19.0,<1" },
+    { name = "gguf", specifier = ">=0.19.0,<1" },
     { name = "graphviz", marker = "sys_platform == 'linux' and extra == 'magi'" },
     { name = "huggingface-hub", specifier = ">=1.0.0" },
     { name = "loguru", specifier = ">=0.7.3" },
@@ -988,11 +985,10 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.67.0" },
     { name = "transformers", specifier = ">=4.41.2" },
 ]
-provides-extras = ["gguf", "flash", "flash4", "flash4-cu13", "magi"]
+provides-extras = ["flash", "flash4", "flash4-cu13", "magi"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "gguf", specifier = ">=0.19.0,<1" },
     { name = "mypy", specifier = ">=2.3.0" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-cov", specifier = ">=7.1.0" },

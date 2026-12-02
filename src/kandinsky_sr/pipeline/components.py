@@ -11,6 +11,7 @@ YAML. Single GPU.
 from __future__ import annotations
 
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -36,12 +37,14 @@ from kandinsky_sr.core.components.model.compiled_kvae import build_compiled_kvae
 from kandinsky_sr.core.components.model.compiled_kvae_v2_magi import build_magi_compiled_kvae
 from kandinsky_sr.core.components.model.dit import get_dit
 from kandinsky_sr.core.components.model.dx_dit import DXDiTWrapper
+from kandinsky_sr.gguf.native import load_gguf_dit
 from kandinsky_sr.pipeline.config import VaeBackend
 from kandinsky_sr.pipeline.diffusers_bundle import (
     COMPONENT_WEIGHTS,
     is_component_dir,
     lu_bank_conf_from_component,
     training_config_from_transformer,
+    transformer_gguf,
 )
 from kandinsky_sr.pipeline.hub import (
     bundle_reference,
@@ -556,8 +559,8 @@ def load_training_config(checkpoint_path: str, vae_backend: VaeBackend) -> tuple
     return conf, vae_name
 
 
-def build_dit(conf: Any, device: str) -> torch.nn.Module:
-    """Instantiate the DiT architecture the training config describes (weights not loaded yet).
+def build_dit(conf: Any) -> torch.nn.Module:
+    """Instantiate the DiT architecture the training config describes on the CPU (weights not loaded yet).
 
     π-Flow DX checkpoints are self-describing via ``trainer.piflow``. With a
     multi-grid head the DiT must be built as ``DXDiTWrapper`` — its output head
@@ -572,8 +575,25 @@ def build_dit(conf: Any, device: str) -> torch.nn.Module:
             out_visual_dim=int(conf.dit.params.out_visual_dim),
             n_grid=piflow_n_grid,
         )
-        return dit.to(device).eval()
-    return get_dit(conf.dit.params).to(device).eval()
+        return dit.eval()
+    return get_dit(conf.dit.params).eval()
+
+
+def load_dit_weights(conf: Any, checkpoint_path: str, device: str) -> torch.nn.Module:
+    """Build the DiT on ``device`` with the weights of ``checkpoint_path``, loaded strictly.
+
+    A GGUF bundle's ``transformer`` component loads its quantized root file
+    (see :mod:`kandinsky_sr.gguf.native`); anything else goes through
+    :func:`resolve_dit_state_dict`.
+    """
+    gguf_weights = transformer_gguf(Path(checkpoint_path))
+    if gguf_weights is not None:
+        logger.info("Loading GGUF DiT weights {}", gguf_weights)
+        return load_gguf_dit(partial(build_dit, conf), Path(checkpoint_path), gguf_weights).to(device).eval()
+    dit = build_dit(conf).to(device)
+    state_dict = resolve_dit_state_dict(checkpoint_path, CheckpointConfig(), device)
+    dit.load_state_dict(state_dict, strict=True)
+    return dit
 
 
 def attach_piflow_sampler(dit: torch.nn.Module, conf: Any) -> None:
@@ -625,7 +645,7 @@ def load_dit(
         conf: The training config (``load_training_config``).
         checkpoint_path: Local Diffusers ``transformer`` component, DiT step
             dir or ``.safetensors`` / ``.pt`` file; a sharded ``model/`` dir is
-            merged online.
+            merged online. A GGUF bundle's component loads its quantized file.
         device: Target CUDA device.
         dit_overrides: Post-load attribute overrides applied via ``setattr``
             (e.g. ``{"visual_cond": True}``), on top of the ones a bundle stores.
@@ -633,12 +653,9 @@ def load_dit(
             keeps the checkpoint's value.
     """
     logger.info("Building DiT...")
-    dit = build_dit(conf, device)
     started = time.perf_counter()
-    state_dict = resolve_dit_state_dict(checkpoint_path, CheckpointConfig(), device)
-    dit.load_state_dict(state_dict, strict=True)
-    logger.info("DiT loaded ({} keys) in {:.1f}s", len(state_dict), time.perf_counter() - started)
-    del state_dict
+    dit = load_dit_weights(conf, checkpoint_path, device)
+    logger.info("DiT loaded in {:.1f}s", time.perf_counter() - started)
     _apply_instruct_type_override(dit, instruct_type_override)
     apply_dit_overrides(dit, merged_dit_overrides(conf, dit_overrides))
     attach_piflow_sampler(dit, conf)

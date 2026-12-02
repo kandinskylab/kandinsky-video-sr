@@ -134,7 +134,7 @@ def test_bundle_repo_downloads_only_what_the_dit_needs(fake_hub: FakeHub) -> Non
     assert resolved == str(fake_hub.repos[BUNDLE_REPO] / "transformer")
     assert fake_hub.requests == [
         (BUNDLE_REPO, ("model_index.json",)),
-        (BUNDLE_REPO, ("model_index.json", "transformer/*", "scheduler/*")),
+        (BUNDLE_REPO, ("model_index.json", "transformer/*", "scheduler/*", "*.gguf")),
     ]
 
 
