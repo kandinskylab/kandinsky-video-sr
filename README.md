@@ -187,7 +187,7 @@ The models are published as Diffusers bundles: one repository holds the SR DiT, 
 
 #### GGUF in `kandy-sr`
 
-`checkpoint_path: kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF` runs the [GGUF Q8_0](#gguf-q8_0) bundle. The loader finds the `.gguf` file at the bundle root and keeps the block linears of the DiT in Q8_0. A local copy of the GGUF bundle works the same way. `kandy-sr` also frees the latent-upscaler weights that inference never uses, for every checkpoint. With the GGUF bundle, the default `split` KVAE peaks at 20.9 GiB at both x2 and x4, against 24.7 GiB with the bf16 bundle. Memory, speed and first-run times of every variant are in [docs/benchmarks.md](docs/benchmarks.md).
+`checkpoint_path: kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF` runs the [GGUF Q8_0](#gguf-q8_0) bundle. The loader finds the `.gguf` file at the bundle root and keeps the block linears of the DiT in Q8_0. A local copy of the GGUF bundle works the same way. `kandy-sr` also frees the latent-upscaler weights that inference never uses, for every checkpoint. With the GGUF bundle, the default `split_eager` KVAE peaks at 21.9 GiB at both x2 and x4, against 25.8 GiB with the bf16 bundle. Memory, speed and first-run times of every variant are in [docs/benchmarks.md](docs/benchmarks.md).
 
 #### 3. Run Inference
 
