@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pydantic
@@ -9,10 +10,11 @@ import torch
 from loguru import logger
 from omegaconf import OmegaConf
 
-from kandinsky_sr.core.components.latent_upscaler.config import ModelConfig
-from kandinsky_sr.core.components.latent_upscaler.model.factory import build_upsampler
 from kandinsky_sr.core.algo.checkpoint import load, validate_local_path
 from kandinsky_sr.core.algo.safetensors_io import is_safetensors_path, load_safetensors_state_dict
+from kandinsky_sr.core.components.latent_upscaler.config import ModelConfig
+from kandinsky_sr.core.components.latent_upscaler.model.factory import build_upsampler
+from kandinsky_sr.core.utils.module_probe import unused_children
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
 
 
 SUPPORTED_TARGET_SCALES = ("2x", "4x")
+PROBE_FRAMES = 2
+PROBE_SIZE = 8
 
 
 class LatentUpscalerBank(torch.nn.ModuleDict):
@@ -153,11 +157,41 @@ def load_single_latent_upscaler(
     if target_scale not in SUPPORTED_TARGET_SCALES:
         msg = f"latent_upscaler.target_scale must be one of {SUPPORTED_TARGET_SCALES}, got {target_scale!r}"
         raise ValueError(msg)
+    upscaler.target_scale = target_scale  # type: ignore[assignment]
+    dropped = drop_unused_modules(upscaler, model_conf)
+    if dropped:
+        logger.info("Latent upscaler {}: freed modules its forward never runs: {}", target_scale, dropped)
 
     upscaler.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
     upscaler.scaling_factor = vae_scaling_factor  # type: ignore[assignment]
-    upscaler.target_scale = target_scale  # type: ignore[assignment]
     return upscaler
+
+
+def drop_unused_modules(upscaler: nn.Module, model_conf: ModelConfig) -> list[str]:
+    """Free the children of ``upscaler`` that its inference ``forward`` never runs; outputs stay bit-identical.
+
+    The released x2 upscaler stores the x4 backbone it was initialized from
+    (``input_proj``, ``pre_blocks``, ...), and a multi-scale x4 upscaler its
+    training-only 2x head. A ``meta``-device replica runs one forward at the
+    upscaler's ``target_scale`` to find them; each is set to ``None`` so the
+    attribute still exists for code that only reads it.
+
+    Args:
+        upscaler: A loaded upscaler with ``target_scale`` set.
+        model_conf: The architecture ``upscaler`` was built from.
+
+    Returns:
+        The names of the children freed by this call (empty when nothing is left to free).
+    """
+    with torch.device("meta"):
+        replica = build_upsampler(model_conf).eval()
+    replica.target_scale = upscaler.target_scale  # type: ignore[assignment]
+    probe = torch.empty(1, model_conf.in_channels, PROBE_FRAMES, PROBE_SIZE, PROBE_SIZE, device="meta")
+    unused = unused_children(replica, partial(run_latent_upscaler, replica, probe))
+    freed = [name for name in unused if getattr(upscaler, name) is not None]
+    for name in freed:
+        setattr(upscaler, name, None)
+    return freed
 
 
 def run_latent_upscaler(upscaler: nn.Module, z: torch.Tensor) -> torch.Tensor:

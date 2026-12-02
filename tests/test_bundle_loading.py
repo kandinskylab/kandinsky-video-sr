@@ -49,6 +49,10 @@ class ToyUpscaler(torch.nn.Module):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.zeros(2))
 
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """Scale the latent, so the loader's unused-module probe has a forward to run."""
+        return z * self.weight[0]
+
 
 @pytest.fixture
 def toy_upscaler(monkeypatch: pytest.MonkeyPatch) -> None:
