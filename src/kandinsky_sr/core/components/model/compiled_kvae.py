@@ -292,9 +292,12 @@ class CompiledCachedCausalVAE(CachedCausalVAE):
         set ``KVAE_COMPILE_ENCODER=1`` to include it.
         """
         self.decoder = torch.nn.utils.convert_conv3d_weight_memory_format(self.decoder, torch.channels_last_3d)
-        n_dec = compile_kvae_leaves(self.decoder, enabled=compile_leaves)
+        if not compile_leaves:
+            logger.info("KVAE runs eager (vae_backend: eager): no leaves compiled")
+            return
+        n_dec = compile_kvae_leaves(self.decoder)
         n_enc = 0
-        if compile_leaves and kvae_encoder_compile_enabled():
+        if kvae_encoder_compile_enabled():
             self.encoder = torch.nn.utils.convert_conv3d_weight_memory_format(self.encoder, torch.channels_last_3d)
             n_enc = compile_kvae_leaves(self.encoder)
         logger.info(

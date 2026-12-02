@@ -234,7 +234,8 @@ class CommonOptions:
             show_default=True,
             help=(
                 "Compile the KVAE decode for every trained base resolution at load instead of only the one "
-                "this clip tiles into (needs GPU memory for all compiled graphs; magi pins decoder weights per graph)."
+                "this clip tiles into (needs GPU memory for all compiled graphs; magi pins decoder weights per graph). "
+                "Only for the compiled backends: split, torch and magi."
             ),
         ),
     ] = False
@@ -349,6 +350,27 @@ def _warm_target_shape(sr: SRConfig, sr_pipe: Any, tiling_scale: int, video: tor
     warmup_target_pass(sr_pipe, run_config, source_hw, video.shape[0], run_lu, lq_video=video)
 
 
+def precompile_vae_decode(sr: SRConfig, sr_pipe: Any, video: torch.Tensor, *, precompile_all_bases: bool) -> None:
+    """Compile the KVAE decode for the base this clip tiles into, or every base; eager backends skip it.
+
+    Args:
+        sr: The resolved SR config.
+        sr_pipe: The loaded pipeline.
+        video: The clip; its last two dims are height and width.
+        precompile_all_bases: Compile every trained base resolution instead of only the clip's.
+    """
+    if sr.vae_backend in EAGER_VAE_BACKENDS:
+        if precompile_all_bases:
+            logger.warning(
+                "--precompile-all-bases does nothing with vae_backend={!r}: its KVAE is not compiled; "
+                "use --vae-backend split to compile it",
+                sr.vae_backend,
+            )
+        return
+    bases = None if precompile_all_bases else [clip_base_resolution(sr_pipe, (video.shape[2], video.shape[3]))]
+    compile_vae_decode(sr_pipe, sr.device, bases=bases)
+
+
 def _run_sr(  # noqa: PLR0913 - CLI knobs stay explicit
     sr: SRConfig,
     resolution_scale: ResolutionScale,
@@ -365,9 +387,7 @@ def _run_sr(  # noqa: PLR0913 - CLI knobs stay explicit
     # tiles into (or every trained base with --precompile-all-bases). An eager
     # KVAE backend has nothing to precompile.
     warmup(sr_pipe.dit, scale_factor_for(sr_pipe), sr.device)
-    if sr.vae_backend not in EAGER_VAE_BACKENDS:
-        bases = None if precompile_all_bases else [clip_base_resolution(sr_pipe, (video.shape[2], video.shape[3]))]
-        compile_vae_decode(sr_pipe, sr.device, bases=bases)
+    precompile_vae_decode(sr, sr_pipe, video, precompile_all_bases=precompile_all_bases)
 
     tiling_scale, pre_upscale = resolve_scale_request(resolution_scale)
     if pre_upscale != 1.0:
