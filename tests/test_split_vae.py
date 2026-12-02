@@ -165,19 +165,8 @@ def test_fitted_temporal_check_accepts_the_kernels_as_fit_or_cast_to_bf16(
         _check_fitted_temporal(fitted, {key: value.to(torch.float16) for key, value in fit.items()}, prefix)
 
 
-@pytest.fixture
-def split_compile_state():
-    """Start from compiled kernels and restore the process-wide switch afterwards (factory tests flip it)."""
-    previous = compile_switch.SplitCompileState.enabled
-    compile_switch.set_split_compile(True)
-    yield compile_switch.SplitCompileState
-    compile_switch.set_split_compile(previous)
-
-
-def test_split_compile_switch_picks_the_kernel_at_call_time(
-    monkeypatch: pytest.MonkeyPatch, split_compile_state: type
-) -> None:
-    """The switch is read on each call, so it works when set after the kernels were decorated at import."""
+def test_split_compile_mode_picks_the_kernel_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mode is read on each call, so it applies to kernels decorated at import, and is restored on exit."""
     monkeypatch.setattr(
         compile_switch.torch, "compile", lambda function, **kwargs: lambda *args: ("compiled", function(*args))
     )
@@ -185,6 +174,31 @@ def test_split_compile_switch_picks_the_kernel_at_call_time(
     expected = 2
 
     assert kernel(1) == ("compiled", expected)
-    compile_switch.set_split_compile(False)
-    assert kernel(1) == expected
-    assert split_compile_state.enabled is False
+    with compile_switch.split_compile_mode(False):
+        assert kernel(1) == expected
+    assert kernel(1) == ("compiled", expected)
+
+
+def test_each_split_sr_vae_keeps_its_own_compile_choice() -> None:
+    """Building a second VAE with another choice must not switch the first one."""
+    seen: list[tuple[str, bool]] = []
+
+    class _Recording(_Inner):
+        def encode(self, x: torch.Tensor, exact: bool = True) -> torch.Tensor:
+            seen.append(("encode", compile_switch.SplitCompileState.enabled))
+            return super().encode(x, exact)
+
+        def decode(self, z: torch.Tensor, seg_len: int = 16) -> torch.Tensor:
+            seen.append(("decode", compile_switch.SplitCompileState.enabled))
+            return super().decode(z, seg_len)
+
+    compiled = SplitSRVAE(_Recording(), compile_kernels=True)
+    eager = SplitSRVAE(_Recording(), compile_kernels=False)
+    for vae in (compiled, eager, compiled):
+        vae.encode(torch.zeros(1, 4))
+        vae.decode(torch.zeros(1, 2))
+
+    compiled_calls = [("encode", True), ("decode", True)]
+    eager_calls = [("encode", False), ("decode", False)]
+    assert seen == compiled_calls + eager_calls + compiled_calls
+    assert compile_switch.SplitCompileState.enabled is True

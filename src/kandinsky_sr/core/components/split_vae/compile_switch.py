@@ -1,30 +1,42 @@
-"""``torch.compile`` for the tiled KVAE kernels, switchable per process.
+"""``torch.compile`` for the tiled KVAE kernels, switchable per call.
 
 Compiling the kernels makes every decode faster, but the first call of each
-tile shape compiles for minutes. ``set_split_compile(False)`` keeps them eager,
-which suits a process that upscales a single clip. The choice is read on every
-call, so it may be made after the module is imported; ``torch.compile`` itself
-compiles nothing until a compiled kernel first runs.
+tile shape compiles for minutes. Inside ``split_compile_mode(False)`` they run
+eagerly, which suits a process that upscales a single clip. Each ``SplitSRVAE``
+enters the mode it was built with around its own encode and decode, so two
+VAEs built with different choices in one process keep their own. Outside any
+mode the kernels run compiled.
 """
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
 
 
 class SplitCompileState:
-    """Whether the tiled KVAE kernels run compiled; one switch for the whole process."""
+    """Whether the tiled KVAE kernels run compiled right now; set by :func:`split_compile_mode`."""
 
     enabled = True
 
 
-def set_split_compile(enabled: bool) -> None:
-    """Run the tiled KVAE kernels compiled (``True``, the default) or eager (``False``)."""
+@contextmanager
+def split_compile_mode(enabled: bool) -> Iterator[None]:
+    """Run the tiled KVAE kernels compiled (``True``) or eager (``False``) inside the block.
+
+    Args:
+        enabled: Whether the kernels called inside the block go through ``torch.compile``.
+    """
+    previous = SplitCompileState.enabled
     SplitCompileState.enabled = enabled
+    try:
+        yield
+    finally:
+        SplitCompileState.enabled = previous
 
 
 def split_compile(function: Callable[..., Any]) -> Callable[..., Any]:
