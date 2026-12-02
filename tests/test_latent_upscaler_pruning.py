@@ -11,7 +11,8 @@ real forward passes before and after; nothing is mocked.
 
 Corner cases: the ``private_full`` x2 entry still builds a view of the shared
 second stage it no longer runs, so freed children must stay readable as
-``None``; a second call finds nothing to free.
+``None``; a second call finds nothing to free; a NATTEN motion-attention
+upscaler cannot run on ``meta``, so it keeps every module instead of failing.
 """
 
 from __future__ import annotations
@@ -56,6 +57,17 @@ X2_LAYOUT: dict[str, Any] = {
     "x2_tail_mode": "private_full",
 }
 LAYOUTS = {"2x": X2_LAYOUT, "4x": X4_LAYOUT}
+NATTEN_MOTION_LAYOUT: dict[str, Any] = {
+    **X4_LAYOUT,
+    "stage_channels": None,
+    "motion_attention": {
+        "backend": "natten",
+        "after_mid_blocks": (1,),
+        "spatial_kernel_size": 3,
+        "temporal_offsets": (-1, 1),
+        "num_heads": 1,
+    },
+}
 FREED = {
     "2x": {
         "input_proj",
@@ -120,3 +132,13 @@ def test_a_second_call_frees_nothing() -> None:
     drop_unused_modules(upscaler, config)
 
     assert drop_unused_modules(upscaler, config) == []
+
+
+def test_an_upscaler_the_probe_cannot_run_keeps_every_module() -> None:
+    config = MultiScaleModelConfig(**NATTEN_MOTION_LAYOUT)
+    upscaler = build_upsampler(config).eval()
+    upscaler.target_scale = "4x"
+    children = dict(upscaler.named_children())
+
+    assert drop_unused_modules(upscaler, config) == []
+    assert dict(upscaler.named_children()) == children

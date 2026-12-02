@@ -3,7 +3,8 @@
 Checkpoints sometimes declare modules that inference never reaches (the x2
 latent upscaler stores the x4 backbone it was initialized from). Running the
 model once, typically on a ``meta``-device replica, shows which direct children
-are used; the others can be freed without changing any output.
+are used; the others can be freed without changing any output. Freeing is
+only a memory saving, so a probe that cannot run reports nothing unused.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import torch
+from loguru import logger
 from torch import nn
 
 
@@ -45,6 +47,15 @@ def called_children(model: nn.Module, run: Callable[[], object]) -> set[str]:
 
 
 def unused_children(model: nn.Module, run: Callable[[], object]) -> list[str]:
-    """Names of ``model``'s direct children that never run during ``run()``."""
-    called = called_children(model, run)
+    """Names of ``model``'s direct children that never run during ``run()``.
+
+    A ``run()`` that raises (an op without a ``meta`` kernel, a CUDA-only
+    attention backend, a kernel larger than the probe) reports no children, so
+    the caller keeps the whole model instead of failing to load it.
+    """
+    try:
+        called = called_children(model, run)
+    except (RuntimeError, NotImplementedError) as error:
+        logger.warning("{}: probe forward failed, keeping every module: {}", type(model).__name__, error)
+        return []
     return [name for name, _ in model.named_children() if name not in called]
