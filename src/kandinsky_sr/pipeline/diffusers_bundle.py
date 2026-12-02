@@ -89,15 +89,20 @@ def is_bundle_dir(path: Path) -> bool:
     return (path / MODEL_INDEX).is_file()
 
 
+def bundle_ggufs(path: Path) -> list[Path]:
+    """The root GGUF files of the bundle whose ``transformer`` component is ``path``; empty otherwise."""
+    if path.name != TRANSFORMER or (path / COMPONENT_WEIGHTS).is_file() or not is_bundle_dir(path.parent):
+        return []
+    return sorted(path.parent.glob(f"*{GGUF_SUFFIX}"))
+
+
 def transformer_gguf(path: Path) -> Path | None:
     """The GGUF weights of a GGUF bundle's ``transformer`` component; ``None`` for any other path.
 
     Raises:
         ValueError: If the bundle root holds more than one GGUF file.
     """
-    if path.name != TRANSFORMER or (path / COMPONENT_WEIGHTS).is_file() or not is_bundle_dir(path.parent):
-        return None
-    files = sorted(path.parent.glob(f"*{GGUF_SUFFIX}"))
+    files = bundle_ggufs(path)
     if len(files) > 1:
         msg = f"{path.parent} holds several GGUF files ({[file.name for file in files]}); keep one per bundle"
         raise ValueError(msg)
@@ -108,7 +113,7 @@ def is_component_dir(path: Path) -> bool:
     """Whether ``path`` is one model component of a bundle (config + weights, or a GGUF bundle's transformer)."""
     if not (path / COMPONENT_CONFIG).is_file():
         return False
-    return (path / COMPONENT_WEIGHTS).is_file() or transformer_gguf(path) is not None
+    return (path / COMPONENT_WEIGHTS).is_file() or bool(bundle_ggufs(path))
 
 
 def read_component_config(component_dir: Path) -> dict[str, Any]:

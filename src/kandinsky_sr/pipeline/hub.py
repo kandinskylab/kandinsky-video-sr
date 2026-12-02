@@ -29,6 +29,7 @@ from huggingface_hub import snapshot_download
 from loguru import logger
 
 from kandinsky_sr.pipeline.diffusers_bundle import (
+    COMPONENT_WEIGHTS,
     COMPONENTS,
     GGUF_SUFFIX,
     LATENT_UPSCALER,
@@ -48,12 +49,15 @@ HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._
 
 
 # Files of a bundle repo each component needs: the DiT also takes its sampler
-# settings, and a GGUF bundle keeps its weights at the root.
+# settings. A GGUF bundle keeps the DiT weights at the root, see ``ROOT_GGUF_PATTERNS``.
 COMPONENT_FILE_PATTERNS = {
-    TRANSFORMER: (f"{TRANSFORMER}/*", f"{SCHEDULER}/*", f"*{GGUF_SUFFIX}"),
+    TRANSFORMER: (f"{TRANSFORMER}/*", f"{SCHEDULER}/*"),
     VAE: (f"{VAE}/*",),
     LATENT_UPSCALER: (f"{LATENT_UPSCALER}/*",),
 }
+# The Hub matches ``*`` across ``/``, so the GGUF files of subfolders are ignored explicitly.
+ROOT_GGUF_PATTERNS = (f"*{GGUF_SUFFIX}",)
+SUBFOLDER_PATTERNS = ("*/*",)
 
 
 class HubReference(NamedTuple):
@@ -89,22 +93,29 @@ def is_hub_reference(value: str) -> bool:
     return parse_hub_reference(value) is not None
 
 
-def download_hf_repo(repo_id: str, allow_patterns: tuple[str, ...] | None = None) -> Path:
-    """Snapshot-download a Hub repo, or only the files matching ``allow_patterns`` (cached)."""
+def download_hf_repo(
+    repo_id: str, allow_patterns: tuple[str, ...] | None = None, ignore_patterns: tuple[str, ...] = ()
+) -> Path:
+    """Snapshot-download a Hub repo, or only the files matching ``allow_patterns`` and not ``ignore_patterns``."""
     logger.info("Resolving Hugging Face repo '{}' ({}; cached)...", repo_id, allow_patterns or "whole snapshot")
     patterns = list(allow_patterns) if allow_patterns is not None else None
-    return Path(snapshot_download(repo_id=repo_id, allow_patterns=patterns))
+    ignored = list(ignore_patterns) or None
+    return Path(snapshot_download(repo_id=repo_id, allow_patterns=patterns, ignore_patterns=ignored))
 
 
 def download_bundle_component(repo_id: str, component: str) -> Path | None:
     """Fetch one component of a bundle repo; ``None`` when the repo is not a Diffusers bundle.
 
     Only ``model_index.json`` is fetched to tell a bundle from a native repo,
-    so a native repo costs one extra metadata request and nothing else.
+    so a native repo costs one extra metadata request and nothing else. The
+    root GGUF weights are fetched only for a transformer without its own
+    safetensors, so a bf16 bundle that also hosts a GGUF never downloads it.
     """
     if not is_bundle_dir(download_hf_repo(repo_id, (MODEL_INDEX,))):
         return None
     root = download_hf_repo(repo_id, (MODEL_INDEX, *COMPONENT_FILE_PATTERNS[component]))
+    if component == TRANSFORMER and not (root / TRANSFORMER / COMPONENT_WEIGHTS).is_file():
+        download_hf_repo(repo_id, ROOT_GGUF_PATTERNS, SUBFOLDER_PATTERNS)
     return root / component
 
 

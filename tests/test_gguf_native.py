@@ -117,9 +117,10 @@ def test_gguf_dit_matches_the_safetensors_dit(gguf_bundle: Path, bf16_bundle: Pa
     assert not loaded.training
 
 
-def test_several_gguf_files_are_refused(gguf_bundle: Path) -> None:
+def test_several_gguf_files_are_refused_only_at_load(gguf_bundle: Path) -> None:
     shutil.copy(gguf_bundle / GGUF_NAME, gguf_bundle / "other-Q8_0.gguf")
 
+    assert is_component_dir(gguf_bundle / "transformer")
     with pytest.raises(ValueError, match="several GGUF files"):
         transformer_gguf(gguf_bundle / "transformer")
 

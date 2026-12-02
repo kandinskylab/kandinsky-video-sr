@@ -11,7 +11,8 @@ replaced by a recorder serving that bundle (or a native-style directory), so
 nothing is downloaded and the requested file patterns can be asserted.
 
 Corner cases: a native repo (no ``model_index.json``) keeps the old full
-snapshot; a component named on a non-bundle repo; a component of the wrong
+snapshot; only a GGUF bundle (a transformer without safetensors) fetches the
+root GGUF, never one from a subfolder; a component named on a non-bundle repo; a component of the wrong
 kind; a local sidecar prefix that merely looks like ``namespace/name/vae``;
 ``"none"`` for the upscaler is never replaced by the bundle's.
 """
@@ -37,6 +38,7 @@ from kandinsky_sr.pipeline.hub import (
 from .conftest import BundleFactory
 
 BUNDLE_REPO = "kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers"
+GGUF_REPO = "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF"
 NATIVE_REPO = "kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s"
 
 
@@ -46,9 +48,17 @@ class FakeHub:
     def __init__(self, repos: dict[str, Path]) -> None:
         self.repos = repos
         self.requests: list[tuple[str, tuple[str, ...] | None]] = []
+        self.ignored: list[tuple[str, ...]] = []
 
-    def __call__(self, repo_id: str, allow_patterns: list[str] | None = None, **_kwargs: Any) -> str:
+    def __call__(
+        self,
+        repo_id: str,
+        allow_patterns: list[str] | None = None,
+        ignore_patterns: list[str] | None = None,
+        **_kwargs: Any,
+    ) -> str:
         self.requests.append((repo_id, tuple(allow_patterns) if allow_patterns is not None else None))
+        self.ignored.append(tuple(ignore_patterns or ()))
         return str(self.repos[repo_id])
 
 
@@ -58,7 +68,10 @@ def fake_hub(make_bundle: BundleFactory, tmp_path: Path, monkeypatch: pytest.Mon
     native.mkdir()
     (native / "model.safetensors").write_bytes(b"x")
     (native / "config.yaml").write_text("dit: {}\n")
-    fake = FakeHub({BUNDLE_REPO: make_bundle(), NATIVE_REPO: native})
+    gguf = make_bundle(name="gguf")
+    (gguf / "transformer" / "diffusion_pytorch_model.safetensors").unlink()
+    (gguf / "model-Q8_0.gguf").write_bytes(b"GGUF")
+    fake = FakeHub({BUNDLE_REPO: make_bundle(), NATIVE_REPO: native, GGUF_REPO: gguf})
     monkeypatch.setattr(hub, "snapshot_download", fake)
     monkeypatch.chdir(tmp_path)  # repo ids must not collide with paths under the working directory
     return fake
@@ -134,8 +147,16 @@ def test_bundle_repo_downloads_only_what_the_dit_needs(fake_hub: FakeHub) -> Non
     assert resolved == str(fake_hub.repos[BUNDLE_REPO] / "transformer")
     assert fake_hub.requests == [
         (BUNDLE_REPO, ("model_index.json",)),
-        (BUNDLE_REPO, ("model_index.json", "transformer/*", "scheduler/*", "*.gguf")),
+        (BUNDLE_REPO, ("model_index.json", "transformer/*", "scheduler/*")),
     ]
+
+
+def test_gguf_bundle_repo_also_fetches_the_root_gguf(fake_hub: FakeHub) -> None:
+    resolved = resolve_checkpoint_reference(GGUF_REPO)
+
+    assert resolved == str(fake_hub.repos[GGUF_REPO] / "transformer")
+    assert fake_hub.requests[-1] == (GGUF_REPO, ("*.gguf",))
+    assert fake_hub.ignored[-1] == ("*/*",)
 
 
 @pytest.mark.parametrize("reference", [BUNDLE_REPO, f"{BUNDLE_REPO}/vae"])
