@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from kandinsky_sr import cli as sr_cli
+from kandinsky_sr.core.components import split_vae
 from kandinsky_sr.core.components.model import compiled_kvae
 from kandinsky_sr.core.components.video_kvae.cached_layers import CachedCausalResnetBlock3D
 from kandinsky_sr.pipeline import components as components_module
@@ -22,6 +23,30 @@ BATCH_SIZE = 2
 def test_sr_rejects_hunyuan_vae_configuration():
     with pytest.raises(ValueError, match="only 'video-kvae'"):
         components_module.build_vae_for_backend(SimpleNamespace(), "hunyuan", "torch")
+
+
+@pytest.mark.parametrize(
+    ("vae_backend", "builder", "compiled"),
+    [("split_eager", "split", False), ("split", "split", True), ("eager", "whole", False), ("torch", "whole", True)],
+)
+def test_each_vae_backend_picks_its_kvae_and_compilation(
+    monkeypatch: pytest.MonkeyPatch, vae_backend: str, builder: str, compiled: bool
+) -> None:
+    """``split*`` build the tiled KVAE, ``eager`` / ``torch`` the whole-tile one; ``split`` and ``torch`` compile."""
+    seen: list[tuple[str, bool]] = []
+
+    def build_split(_conf: object, *, compile_kernels: bool) -> None:
+        seen.append(("split", compile_kernels))
+
+    def build_whole(_conf: object, *, compile_leaves: bool) -> None:
+        seen.append(("whole", compile_leaves))
+
+    monkeypatch.setattr(split_vae, "build_split_sr_vae", build_split)
+    monkeypatch.setattr(components_module, "build_compiled_kvae", build_whole)
+
+    components_module.build_vae_for_backend(SimpleNamespace(checkpoint_path="/kvae"), "video-kvae", vae_backend)
+
+    assert seen == [(builder, compiled)]
 
 
 def test_fractional_scale_uses_pixel_pre_upscale_and_x2_tiling():

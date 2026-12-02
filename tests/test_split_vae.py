@@ -167,9 +167,11 @@ def test_fitted_temporal_check_accepts_the_kernels_as_fit_or_cast_to_bf16(
 
 @pytest.fixture
 def split_compile_state():
-    """Restore the process-wide split-KVAE compile switch after a test."""
-    yield compile_switch.SplitCompileState
+    """Start from compiled kernels and restore the process-wide switch afterwards (factory tests flip it)."""
+    previous = compile_switch.SplitCompileState.enabled
     compile_switch.set_split_compile(True)
+    yield compile_switch.SplitCompileState
+    compile_switch.set_split_compile(previous)
 
 
 def test_split_compile_switch_picks_the_kernel_at_call_time(

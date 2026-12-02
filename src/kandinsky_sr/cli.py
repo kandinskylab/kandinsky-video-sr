@@ -36,6 +36,7 @@ from kandinsky_sr.core.algo.latent_upscaler import (
 from kandinsky_sr.core.algo.mux import mux_video_audio
 from kandinsky_sr.pipeline.components import scale_factor_for
 from kandinsky_sr.pipeline.config import (
+    EAGER_VAE_BACKENDS,
     NablaBackend,
     ResolutionScale,
     SRConfig,
@@ -112,19 +113,9 @@ class CommonOptions:
             name="--vae-backend",
             show_default=True,
             help=(
-                "VAE compilation backend: 'torch' = per-block/leaf torch.compile; "
-                "'magi' = MagiCompiler static graphs; 'split' = tiled torch.compile KVAE."
-            ),
-        ),
-    ] = None
-    compile_vae: Annotated[
-        bool | None,
-        cyclopts.Parameter(
-            name="--compile-vae",
-            show_default=True,
-            help=(
-                "Compile the split KVAE kernels (default). --no-compile-vae keeps them eager: "
-                "a first run about two minutes shorter, slightly slower decodes after it."
+                "How the KVAE runs: 'split_eager' = tiled, uncompiled (default); 'split' = tiled + "
+                "torch.compile; 'eager' = whole tile, uncompiled; 'torch' = whole tile, per-block "
+                "torch.compile; 'magi' = MagiCompiler static graphs."
             ),
         ),
     ] = None
@@ -134,10 +125,9 @@ class CommonOptions:
             name="--nabla",
             show_default=True,
             help=(
-                "NABLA self-attention. Default 'cutedsl': mean-pool 8×16, top-cdf, "
-                "FlexAttention CuteDSL at block 128 (needs flash-attn-4). "
-                "Without flash-attn-4 the run stays on 'flex', the block-64 NABLA, "
-                "and dense flash paths use flash-attn 2."
+                "NABLA self-attention. Default 'flex': the block-64 NABLA. 'cutedsl': mean-pool 8×16, "
+                "top-cdf, FlexAttention CuteDSL at block 128 (needs flash-attn-4; without it the run "
+                "stays on 'flex')."
             ),
         ),
     ] = None
@@ -282,7 +272,6 @@ def _prepare_common(options: CommonOptions) -> SRConfig:
         "latent_upscaler_config": options.latent_upscaler_config,
         "vae_backend": options.vae_backend,
         "nabla": options.nabla,
-        "compile_vae": options.compile_vae,
         "device": options.device,
         "num_steps": options.num_steps,
         "seed": options.seed,
@@ -374,9 +363,9 @@ def _run_sr(  # noqa: PLR0913 - CLI knobs stay explicit
     # One-time compile work happens here, outside the pipeline: flex/nabla
     # attention kernels and the KVAE decode for the base resolution this clip
     # tiles into (or every trained base with --precompile-all-bases). An eager
-    # KVAE (--no-compile-vae) has nothing to precompile.
+    # KVAE backend has nothing to precompile.
     warmup(sr_pipe.dit, scale_factor_for(sr_pipe), sr.device)
-    if sr.compile_vae:
+    if sr.vae_backend not in EAGER_VAE_BACKENDS:
         bases = None if precompile_all_bases else [clip_base_resolution(sr_pipe, (video.shape[2], video.shape[3]))]
         compile_vae_decode(sr_pipe, sr.device, bases=bases)
 

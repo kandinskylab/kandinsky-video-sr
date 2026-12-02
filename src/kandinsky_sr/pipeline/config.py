@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from kandinsky_sr.pipeline.hub import is_hub_reference
 
@@ -23,8 +23,12 @@ ResolutionScale = Literal[2, 2.25, 4]
 # Tiling factor of the DiT pass, after any pre-upscale.
 TilingScale = Literal[2, 4]
 TargetResizeMode = Literal["fit", "exact"]
-VaeBackend = Literal["torch", "magi", "split"]
-# Sparse self-attention. ``flex`` is the block-64 NABLA already in the DiT.
+VaeBackend = Literal["split_eager", "split", "eager", "torch", "magi"]
+# Backends whose kernels run uncompiled: nothing to precompile, short first run.
+EAGER_VAE_BACKENDS: tuple[VaeBackend, ...] = ("split_eager", "eager")
+# Backends that tile the KVAE internally: the packaged decode tiling stays off.
+SPLIT_VAE_BACKENDS: tuple[VaeBackend, ...] = ("split_eager", "split")
+# Sparse self-attention. ``flex`` (the default) is the block-64 NABLA already in the DiT.
 # ``cutedsl`` mean-pools each 8×16 tile and runs FlexAttention at block 128.
 NablaBackend = Literal["flex", "cutedsl"]
 
@@ -55,19 +59,17 @@ class SRConfig(BaseModel):
     # --- Route / backend ---
     mode: Literal["pixel", "latent"] = "pixel"
     kvae_bridge: bool = False
-    # KVAE compilation backend: "split" (tiled torch.compile KVAE; the default),
-    # "torch" (per-block/leaf torch.compile), or "magi" (MagiCompiler, needs the
-    # `magi` extra). Split tiles encode and decode internally.
-    vae_backend: VaeBackend = "split"
-    # Compile the split KVAE kernels (the default). False keeps them eager: the
-    # first run gets about two minutes shorter and every decode a little slower,
-    # which suits upscaling a single clip. Split backend only.
-    compile_vae: bool = True
-    # Self-attention for nabla DiTs. "cutedsl" is the default: mean-pool each
-    # 8×16 tile and run FlexAttention CuteDSL at block 128. It needs
-    # flash-attn-4. When that package is missing the factory stays on "flex",
-    # the block-64 NABLA, and dense flash paths use flash-attn 2.
-    nabla: NablaBackend = "cutedsl"
+    # How the KVAE runs: "split_eager" (tiled, uncompiled; the default: a short
+    # first run and a low peak), "split" (tiled + torch.compile: a few seconds
+    # faster per clip after a longer first run), "eager" (whole-tile KVAE,
+    # uncompiled), "torch" (whole-tile KVAE, per-block torch.compile) or "magi"
+    # (MagiCompiler, needs the `magi` extra). See docs/config.md.
+    vae_backend: VaeBackend = "split_eager"
+    # Self-attention for nabla DiTs. "flex" is the default: the block-64 NABLA
+    # (~10% faster on H100). "cutedsl" mean-pools each 8×16 tile and runs
+    # FlexAttention CuteDSL at block 128; it needs flash-attn-4, and without
+    # that package the factory stays on "flex".
+    nabla: NablaBackend = "flex"
     # CUDA device the pipeline runs on ("cuda:0", "cuda:1", ...). The CLI
     # --device option overrides it, like every other setting.
     device: str = "cuda:0"
@@ -97,13 +99,6 @@ class SRConfig(BaseModel):
     # Delivery tier name, explicit WxH, or None to keep raw SR dimensions.
     target_resolution: str | None = None
     target_resize_mode: TargetResizeMode = "fit"
-
-    @model_validator(mode="after")
-    def eager_vae_needs_split_backend(self) -> SRConfig:
-        """``compile_vae: false`` switches the split KVAE kernels; other backends have their own compile setup."""
-        if not self.compile_vae and self.vae_backend != "split":
-            raise ValueError("compile_vae: false needs vae_backend: split")
-        return self
 
 
 PATH_FIELDS = ("checkpoint_path", "vae_path", "source_vae_path", "latent_upscaler_config")
@@ -156,6 +151,8 @@ __all__ = [
     "SRConfig",
     "TargetResizeMode",
     "TilingScale",
+    "EAGER_VAE_BACKENDS",
+    "SPLIT_VAE_BACKENDS",
     "VaeBackend",
     "load_sr_config_yaml",
     "path_from_config",

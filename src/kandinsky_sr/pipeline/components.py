@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import torch
 from loguru import logger
@@ -38,7 +38,7 @@ from kandinsky_sr.core.components.model.compiled_kvae_v2_magi import build_magi_
 from kandinsky_sr.core.components.model.dit import get_dit
 from kandinsky_sr.core.components.model.dx_dit import DXDiTWrapper
 from kandinsky_sr.gguf.native import load_gguf_dit
-from kandinsky_sr.pipeline.config import VaeBackend
+from kandinsky_sr.pipeline.config import SPLIT_VAE_BACKENDS, VaeBackend
 from kandinsky_sr.pipeline.diffusers_bundle import (
     COMPONENT_WEIGHTS,
     is_component_dir,
@@ -138,10 +138,12 @@ def build_vae_for_backend(vae_conf: Any, vae_name: str, vae_backend: VaeBackend)
         vae_conf: The training config's ``vae`` section (``name`` +
             ``checkpoint_path`` already resolved to a local prefix).
         vae_name: ``vae_conf.name`` (passed separately for logging/dispatch).
-        vae_backend: ``"torch"`` — per-block/leaf ``torch.compile``
-            (``compiled_kvae.py``); ``"magi"`` — MagiCompiler static graphs
-            per temporal segment (``compiled_kvae_v2_magi.py``); ``"split"`` —
-            tiled ``torch.compile`` KVAE (``split_vae``).
+        vae_backend: ``"split_eager"`` / ``"split"`` — the tiled KVAE
+            (``split_vae``), uncompiled or with ``torch.compile``;
+            ``"eager"`` / ``"torch"`` — the whole-tile KVAE
+            (``compiled_kvae.py``), uncompiled or with per-block/leaf
+            ``torch.compile``; ``"magi"`` — MagiCompiler static graphs per
+            temporal segment (``compiled_kvae_v2_magi.py``).
 
     Returns:
         The built VAE (eval/bfloat16 handled by the builders or the caller).
@@ -155,15 +157,15 @@ def build_vae_for_backend(vae_conf: Any, vae_name: str, vae_backend: VaeBackend)
 
     if vae_backend == "magi":
         return build_magi_compiled_kvae(vae_conf)
-    if vae_backend == "split":
+    if vae_backend in SPLIT_VAE_BACKENDS:
         from kandinsky_sr.core.components.split_vae import build_split_sr_vae  # noqa: PLC0415
 
-        logger.info("building split SR VAE from {}", vae_conf.checkpoint_path)
-        return build_split_sr_vae(vae_conf)
-    if vae_backend != "torch":
-        msg = f"Unknown vae_backend {vae_backend!r}; expected 'torch', 'magi', or 'split'."
+        logger.info("building split SR VAE ({}) from {}", vae_backend, vae_conf.checkpoint_path)
+        return build_split_sr_vae(vae_conf, compile_kernels=vae_backend == "split")
+    if vae_backend not in ("torch", "eager"):
+        msg = f"Unknown vae_backend {vae_backend!r}; expected one of {get_args(VaeBackend)}."
         raise ValueError(msg)
-    return build_compiled_kvae(vae_conf)
+    return build_compiled_kvae(vae_conf, compile_leaves=vae_backend == "torch")
 
 
 def _find_local_training_config(search_dir: Path) -> Path | None:
@@ -778,7 +780,7 @@ def load_sr_components(  # noqa: PLR0913
         latent_upscaler_config: A bundle or its ``latent_upscaler`` component,
             an LU bank YAML (or its dir / repo id); ``"none"`` disables the
             LU, ``None`` takes the upscalers of the checkpoint's bundle.
-        vae_backend: VAE compilation backend, ``"torch"``, ``"magi"``, or ``"split"``.
+        vae_backend: How the KVAE runs (see :func:`build_vae_for_backend`).
         dit_overrides: Post-load DiT attribute overrides (see :func:`load_dit`).
         instruct_type_override: Post-load ``instruct_type`` override.
         lu_load_scales: Bank entries loaded eagerly; ``None`` = all.

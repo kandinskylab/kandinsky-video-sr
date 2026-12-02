@@ -13,6 +13,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from kandinsky_sr.core.components.split_vae.compile_switch import set_split_compile
 from kandinsky_sr.core.components.split_vae.split_kvae import SplitVAE, build_split_kvae
 from kandinsky_sr.core.components.video_kvae.cached_model import DecoderOutput
 
@@ -55,8 +56,15 @@ class SplitSRVAE(nn.Module):
         return DecoderOutput(sample=sample)
 
 
-def build_split_sr_vae(vae_conf: Any) -> SplitSRVAE:
-    """Build the tiled KVAE from the training config's ``vae`` section."""
+def build_split_sr_vae(vae_conf: Any, *, compile_kernels: bool = True) -> SplitSRVAE:
+    """Build the tiled KVAE from the training config's ``vae`` section.
+
+    Args:
+        vae_conf: The section with ``checkpoint_path`` (and optionally ``dtype``).
+        compile_kernels: Run the tiled kernels through ``torch.compile`` (``vae_backend: split``)
+            or eagerly (``vae_backend: split_eager``).
+    """
+    set_split_compile(compile_kernels)
     conf = SimpleNamespace(
         checkpoint_path=str(vae_conf.checkpoint_path),
         dtype=getattr(vae_conf, "dtype", "bf16"),

@@ -137,7 +137,7 @@ The `kandy-sr` CLI and the `kandinsky_sr` package run the same bundles with extr
 
 #### 1. Install
 
-Install the base package from GitHub. The default KVAE backend is the tiled `split` VAE. NABLA defaults to CuteDSL (`nabla: cutedsl`) when flash-attn-4 is installed, and stays on the block-64 kernel otherwise:
+Install the base package from GitHub. The default KVAE backend is the tiled, uncompiled `split_eager` VAE, and NABLA attention defaults to the block-64 kernel (`nabla: flex`). `nabla: cutedsl` runs FlexAttention CuteDSL at block 128 and needs flash-attn-4:
 
 ```bash
 pip install "kandinsky-6-sr[flash4] @ git+https://github.com/kandinskylab/kandinsky-6-sr"
@@ -199,7 +199,7 @@ kandy-sr from-video --config sr_config.yaml --input lq.mp4 --output-dir outputs 
     --device "cuda:0" --resolution-scale 4 --vae-backend magi
 ```
 
-For a single clip, add `--no-compile-vae`: the KVAE then runs without compilation, so the first run gets about two minutes shorter and each next run a few seconds slower. [docs/benchmarks.md](docs/benchmarks.md) has the trade-off for every variant.
+By default the KVAE runs without compilation (`vae_backend: split_eager`), which keeps the first run short. To upscale many clips in one process, add `--vae-backend split`: the first run gets about two minutes longer, and each next run a few seconds faster. All backends are explained in [docs/config.md](docs/config.md#kvae-backends). [docs/benchmarks.md](docs/benchmarks.md) has the trade-off for every variant.
 
 `--config` can be replaced by the `KANDY_SR_CONFIG` env var; explicit CLI options override the YAML (`kandy-sr from-video --help` lists them).
 
@@ -225,7 +225,7 @@ The `comfyui/` directory contains extension source code; no manual copying is ne
 
 ## Inference Time on H100
 
-Measured with the 2-step distilled SR DiT of VSR 1.0 ([Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers); VSR 2.0 has the same architecture and step count) on a 5-second (121 frames, 24 fps) 768×512 clip, torch 2.10.0+cu128, with the KVAE decode precompiled at load (`kandy-sr` default) and `--warmup`. 
+Measured with the 2-step distilled SR DiT of VSR 1.0 ([Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers); VSR 2.0 has the same architecture and step count) on a 5-second (121 frames, 24 fps) 768×512 clip, torch 2.10.0+cu128, with the compiled KVAE decode precompiled at load (`vae_backend: split`) and `--warmup`. The current defaults and every variant are compared in [docs/benchmarks.md](docs/benchmarks.md).
 The time covers the SR pass itself (whole-clip KVAE encode, per-tile latent upscale, DiT and KVAE decode, and Hanning-blend stitching), excluding model load, warmup, video reading and saving.
 
 | Input (W×H) | Scale | Output (W×H) | Tiles | Time |

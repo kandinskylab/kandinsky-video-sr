@@ -11,11 +11,18 @@ full k6 pipeline YAML with unrelated top-level sections.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import get_args
 
 import pytest
 from pydantic import ValidationError
 
-from kandinsky_sr.pipeline.config import SRConfig, load_sr_config_yaml
+from kandinsky_sr.pipeline.config import (
+    EAGER_VAE_BACKENDS,
+    SPLIT_VAE_BACKENDS,
+    SRConfig,
+    VaeBackend,
+    load_sr_config_yaml,
+)
 
 DEFAULT_RESOLUTION_SCALE = 2.25
 
@@ -83,7 +90,6 @@ def test_split_vae_and_cutedsl_nabla_load_from_yaml(tmp_path: Path) -> None:
 
     assert sr.vae_backend == "split"
     assert sr.nabla == "cutedsl"
-    assert sr.compile_vae is True
 
 
 def test_missing_sr_section_raises(tmp_path: Path) -> None:
@@ -100,9 +106,8 @@ def test_defaults() -> None:
     assert sr.device == "cuda:0"
     assert sr.resolution_scale == DEFAULT_RESOLUTION_SCALE
     assert sr.enabled is False
-    assert sr.vae_backend == "split"
-    assert sr.nabla == "cutedsl"
-    assert sr.compile_vae is True
+    assert sr.vae_backend == "split_eager"
+    assert sr.nabla == "flex"
 
 
 @pytest.mark.parametrize("scale", [2, 2.25, 4])
@@ -115,8 +120,8 @@ def test_resolution_scale_rejects_other_values() -> None:
         SRConfig(resolution_scale=3)
 
 
-def test_eager_vae_is_refused_outside_the_split_backend() -> None:
-    """``compile_vae: false`` switches only the split KVAE kernels; other backends must not silently ignore it."""
-    assert SRConfig(compile_vae=False).vae_backend == "split"
-    with pytest.raises(ValueError, match="needs vae_backend: split"):
-        SRConfig(compile_vae=False, vae_backend="torch")
+def test_eager_backends_are_the_uncompiled_ones() -> None:
+    """The CLI skips the KVAE precompile for exactly these backends; the tiled pair keeps the packaged tiling off."""
+    assert EAGER_VAE_BACKENDS == ("split_eager", "eager")
+    assert SPLIT_VAE_BACKENDS == ("split_eager", "split")
+    assert {SRConfig(vae_backend=backend).vae_backend for backend in get_args(VaeBackend)} == set(get_args(VaeBackend))

@@ -279,8 +279,11 @@ class CompiledCachedCausalVAE(CachedCausalVAE):
     convention are inherited unchanged.
     """
 
-    def compile_for_inference(self) -> None:
+    def compile_for_inference(self, *, compile_leaves: bool = True) -> None:
         """Convert decoder convs to ``channels_last_3d`` and wrap the leaves.
+
+        ``compile_leaves=False`` keeps the layout change but leaves every forward
+        eager (``vae_backend: eager``).
 
         Call AFTER weights are loaded and the model is cast to its inference
         dtype — compiled artifacts are specialized to parameter dtype/layout.
@@ -289,9 +292,9 @@ class CompiledCachedCausalVAE(CachedCausalVAE):
         set ``KVAE_COMPILE_ENCODER=1`` to include it.
         """
         self.decoder = torch.nn.utils.convert_conv3d_weight_memory_format(self.decoder, torch.channels_last_3d)
-        n_dec = compile_kvae_leaves(self.decoder)
+        n_dec = compile_kvae_leaves(self.decoder, enabled=compile_leaves)
         n_enc = 0
-        if kvae_encoder_compile_enabled():
+        if compile_leaves and kvae_encoder_compile_enabled():
             self.encoder = torch.nn.utils.convert_conv3d_weight_memory_format(self.encoder, torch.channels_last_3d)
             n_enc = compile_kvae_leaves(self.encoder)
         logger.info(
@@ -330,7 +333,7 @@ class CompiledCachedCausalVAE(CachedCausalVAE):
             return super().decode(z, split_list)
 
 
-def build_compiled_kvae(conf: object) -> CompiledCachedCausalVAE:
+def build_compiled_kvae(conf: object, *, compile_leaves: bool = True) -> CompiledCachedCausalVAE:
     """Build the compiled causal video KVAE from a ``vae:`` config section.
 
     Mirrors the ``video-kvae`` branch of ``model.vae.build_vae`` (sidecar
@@ -341,6 +344,7 @@ def build_compiled_kvae(conf: object) -> CompiledCachedCausalVAE:
     Args:
         conf: Configuration with ``name == "video-kvae"`` and
             ``checkpoint_path`` attributes.
+        compile_leaves: ``False`` builds the same KVAE without ``torch.compile``.
 
     Returns:
         Compiled KVAE in eval mode, bfloat16, with ``config`` attached.
@@ -352,5 +356,5 @@ def build_compiled_kvae(conf: object) -> CompiledCachedCausalVAE:
     kvae.init_from_ckpt(kvae_weights_path(str(conf.checkpoint_path)))  # type: ignore[attr-defined]
     kvae = kvae.eval().bfloat16()
     kvae.config = vae_config
-    kvae.compile_for_inference()
+    kvae.compile_for_inference(compile_leaves=compile_leaves)
     return kvae
