@@ -8,13 +8,16 @@ and the [GGUF bundle](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-
 - **First run** is what a single clip costs: model load plus the first call, which compiles. Every run started
   with empty inductor and triton caches.
 - **Next runs** is one more call in the same process, after the compilation.
-- **Peak VRAM** is the peak PyTorch allocation during a call. **Weights** is what the models hold on the GPU.
+- **Peak VRAM** is the peak PyTorch allocation during a call.
+- **Weights on GPU** is the memory the models hold between calls. For Diffusers it is the bytes of the models'
+  parameters and buffers. For `kandy-sr` it is the PyTorch allocation after the warmup call, which also covers
+  the few tensors the pipeline keeps on the GPU between calls.
 
 ## Results
 
 A 5 s clip at 864×480 and 24 fps (121 frames). Output: 1728×960 at x2 and 3456×1920 at x4.
 
-| Pipeline | Bundle | KVAE | Weights | Peak VRAM x2 / x4 | First run x2 / x4 | Next runs x2 / x4 |
+| Pipeline | Bundle | KVAE | Weights on GPU | Peak VRAM x2 / x4 | First run x2 / x4 | Next runs x2 / x4 |
 |---|---|---|---:|---:|---:|---:|
 | `kandy-sr` | bf16 | `split` (default) | 12.75 GiB | 24.7 / 24.7 GiB | 339 / 423 s | 43.9 / 146.9 s |
 | `kandy-sr` | GGUF | `split` (default) | 8.87 GiB | **20.9 / 20.9 GiB** | 334 / 424 s | 43.8 / 145.6 s |
