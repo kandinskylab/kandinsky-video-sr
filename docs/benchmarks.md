@@ -47,6 +47,20 @@ Diffusers variants:
 - The bf16 rows call `drop_unused_upscaler_modules`; the GGUF loader does it on its own.
 - The compiled-decoder rows add `pipe.vae.decoder.compile()`.
 
+### Whole-tile eager KVAE
+
+`vae_backend: eager` decodes each tile whole without compilation. It was measured once, with the GGUF bundle and
+`nabla: cutedsl`, in an earlier batch that was not run under the conditions of the tables above. The `split_eager` row
+comes from the same batch, so only the two rows compare with each other:
+
+| Bundle | KVAE | Weights on GPU | Peak VRAM x2 / x4 | First run x2 / x4 | Next runs x2 / x4 |
+|---|---|---:|---:|---:|---:|
+| GGUF | `eager`, `cutedsl` | 8.87 GiB | 36.3 / 36.3 GiB | 183 / 415 s | 98.2 / 327.3 s |
+| GGUF | `split_eager`, `cutedsl` | 8.87 GiB | 21.9 / 21.9 GiB | 195 / 297 s | 50.7 / 155.6 s |
+
+Each next run takes about twice as long as with `split_eager`, and the peak is 14 GiB higher, so `eager` is only a
+reference for debugging the tiled KVAE.
+
 ## Reading the table
 
 - **One clip: compile nothing you can skip.** Plain Diffusers finishes a single clip first, in 85 s at x2.

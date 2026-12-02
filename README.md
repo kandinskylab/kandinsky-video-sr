@@ -111,7 +111,7 @@ The Diffusers pipeline is video-only; mux the source audio back in if you need i
 [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) stores the linear weights of the transformer blocks in Q8_0. Its transformer file takes 1.52 GB instead of 3.19 GB. The repository also includes the bf16 VAE and latent upscalers. Diffusers can't load this GGUF on its own, because `Kandinsky6SRTransformer3DModel` has no `from_single_file`. Use the loader from this package, which returns a regular `Kandinsky6SRPipeline`:
 
 ```bash
-pip install "kandinsky-6-sr @ git+https://github.com/kandinskylab/kandinsky-6-sr"
+pip install "kandinsky-6-sr @ git+https://github.com/kandinskylab/kandinsky-video-sr"
 ```
 
 ```python
@@ -140,14 +140,14 @@ The `kandy-sr` CLI and the `kandinsky_sr` package run the same bundles with extr
 Install the base package from GitHub. The default KVAE backend is the tiled, uncompiled `split_eager` VAE, and NABLA attention defaults to the block-64 kernel (`nabla: flex`). `nabla: cutedsl` runs FlexAttention CuteDSL at block 128 and needs flash-attn-4:
 
 ```bash
-pip install "kandinsky-6-sr[flash4] @ git+https://github.com/kandinskylab/kandinsky-6-sr"
-# CUDA 13: pip install "kandinsky-6-sr[flash4-cu13] @ git+https://github.com/kandinskylab/kandinsky-6-sr"
+pip install "kandinsky-6-sr[flash4] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
+# CUDA 13: pip install "kandinsky-6-sr[flash4-cu13] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
 ```
 
 `flash-attn-4` provides `flash_attn.cute`, which FlexAttention `BACKEND=FLASH` imports. If that extra cannot be installed, install flash-attn 2 instead. NABLA then uses the block-64 kernel, and the dense flash paths use FA2:
 
 ```bash
-pip install "kandinsky-6-sr[flash] @ git+https://github.com/kandinskylab/kandinsky-6-sr"
+pip install "kandinsky-6-sr[flash] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
 ```
 
 In a checkout, `just setup` does the same: it installs flash-attn-4 (the `flash4-cu13` extra on CUDA 13) and falls back to flash-attn 2 when that install fails.
@@ -159,7 +159,7 @@ not available on PyPI and must be installed separately from its `v1.1.0` Git tag
 (the older `v1.0.0` is not compatible):
 
 ```bash
-pip install "kandinsky-6-sr[magi] @ git+https://github.com/kandinskylab/kandinsky-6-sr"
+pip install "kandinsky-6-sr[magi] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
 # pip install "kandinsky-6-sr[magi]"
 pip install "setuptools>=61.0" wheel versioningit
 pip install --no-build-isolation "magi_compiler @ git+https://github.com/SandAI-org/MagiCompiler.git@v1.1.0"
@@ -225,7 +225,9 @@ The `comfyui/` directory contains extension source code; no manual copying is ne
 
 ## Inference Time on H100
 
-Measured with the 2-step distilled SR DiT of VSR 1.0 ([Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers); VSR 2.0 has the same architecture and step count) on a 5-second (121 frames, 24 fps) 768×512 clip, torch 2.10.0+cu128, with the compiled KVAE decode precompiled at load (`vae_backend: split`) and `--warmup`. The current defaults and every variant are compared in [docs/benchmarks.md](docs/benchmarks.md).
+This table predates the current defaults (`vae_backend: split_eager`, `nabla: flex`); [docs/benchmarks.md](docs/benchmarks.md) has VSR 2.0 numbers for every backend, with first-run times and peak VRAM.
+
+Measured with the 2-step distilled SR DiT of VSR 1.0 ([Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers); VSR 2.0 has the same architecture and step count) on a 5-second (121 frames, 24 fps) 768×512 clip, torch 2.10.0+cu128, with the compiled KVAE decode precompiled at load (`vae_backend: split`) and `--warmup`.
 The time covers the SR pass itself (whole-clip KVAE encode, per-tile latent upscale, DiT and KVAE decode, and Hanning-blend stitching), excluding model load, warmup, video reading and saving.
 
 | Input (W×H) | Scale | Output (W×H) | Tiles | Time |

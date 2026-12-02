@@ -34,8 +34,8 @@ for minutes. Measured times for each backend are in [benchmarks.md](benchmarks.m
 | Value | Decodes a tile | Compiled | First run | Next runs | Peak VRAM | Use it for |
 |---|---|---|---|---|---|---|
 | `split_eager` (default) | in pieces | no | short | fast | lowest, same at x2 and x4 | one or a few clips per process |
-| `split` | in pieces | `torch.compile` | about 2 min longer | 3–7 s faster per clip | lowest, same at x2 and x4 | many clips in one process |
-| `eager` | whole | no | short | about twice slower | high, grows with the tile | debugging and reference runs |
+| `split` | in pieces | `torch.compile` | about 2 min longer | 2–3 s faster per clip at x2, 6–9 s at x4 | lowest, same at x2 and x4 | many clips in one process |
+| `eager` | whole | no | short | about twice slower ([measured](benchmarks.md#whole-tile-eager-kvae) with GGUF and `cutedsl`) | high, grows with the tile | debugging and reference runs |
 | `torch` | whole | `torch.compile` per block | long | close to `split_eager` | high, grows with the tile | `decode_spatial_splits` or `decode_segment_frames` |
 | `magi` | whole | MagiCompiler static graphs | not measured | not measured | not measured | setups with MagiCompiler installed (`magi` extra) |
 

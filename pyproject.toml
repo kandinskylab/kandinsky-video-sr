@@ -65,8 +65,8 @@ magi = [
 ]
 
 [project.urls]
-Repository = "https://github.com/kandinskylab/kandinsky-6-sr"
-Issues = "https://github.com/kandinskylab/kandinsky-6-sr/issues"
+Repository = "https://github.com/kandinskylab/kandinsky-video-sr"
+Issues = "https://github.com/kandinskylab/kandinsky-video-sr/issues"
 
 [project.scripts]
 kandy-sr = "kandinsky_sr.cli:main"
