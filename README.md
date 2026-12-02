@@ -41,7 +41,7 @@ For image enhancement and upscaling, see **Kandinsky ImageSR 2.0**.
 
 ## 📰 News
 
-- 2026/12/01: Released the **GGUF Q8_0** transformer of VSR 2.0 — [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF): a 1.52 GB transformer file instead of 3.19 GB, see [GGUF Q8_0](#gguf-q8_0).
+- 2026/12/01: Released the **GGUF Q8_0** transformer of VSR 2.0 — [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF): a 1.52 GB transformer file instead of 3.19 GB, see [GGUF Q8_0](#gguf-q8_0). `kandy-sr` runs it directly with a 20.9 GiB peak at x2 and x4 instead of 27.4 GiB, see [GGUF in `kandy-sr`](#gguf-in-kandy-sr).
 - 2026/11/26: Released **Kandinsky 6.0 VSR 2.0** — [Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers): more natural generation and a noticeably cleaner x4 upscale (SD → 2K).
 - 2026/10/23: Kandinsky 6.0 and Kandinsky 6.0 VSR are available in 🧨 [Diffusers v0.42.0](https://github.com/huggingface/diffusers/releases/tag/v0.42.0) (`Kandinsky6TI2VAPipeline`, `Kandinsky6SRPipeline`, `PiflowScheduler`).
 - 2026/10/06: We open-sourced [**Kandinsky 6.0**](https://github.com/kandinskylab/kandinsky-6) and **Kandinsky 6.0 Video Super-Resolution**, together with the [technical report](https://arxiv.org/abs/2610.05608).
@@ -85,6 +85,8 @@ output = pipe(
 export_to_video(output.frames[0], "lq_sr.mp4", fps=24)
 ```
 
+With this package installed, `drop_unused_upscaler_modules(pipe.latent_upscaler)` (from `kandinsky_sr.pipeline.diffusers_upscaler`) frees 2.7 GiB of latent-upscaler weights that inference never uses; call it right after `from_pretrained`. The x2 upscaler stores the x4-style backbone it was initialized from, but its `forward` runs only its own x2 path. The x2 and x4 outputs stay bit-identical, and one pipeline can still run both scales. With the pipeline on the GPU the peak drops from 35.16 to 32.46 GiB at x2 and from 49.45 to 46.75 GiB at x4.
+
 The Diffusers pipeline is video-only; mux the source audio back in if you need it. A step-by-step version is in `notebooks/sr_inference_example_diffusers.ipynb`. See the [Diffusers Kandinsky 6 docs](https://huggingface.co/docs/diffusers/main/en/api/pipelines/kandinsky6#video-super-resolution) for details.
 
 #### GGUF Q8_0
@@ -92,7 +94,7 @@ The Diffusers pipeline is video-only; mux the source audio back in if you need i
 [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) stores the linear weights of the transformer blocks in Q8_0. Its transformer file takes 1.52 GB instead of 3.19 GB. The repository also includes the bf16 VAE and latent upscalers. Diffusers can't load this GGUF on its own, because `Kandinsky6SRTransformer3DModel` has no `from_single_file`. Use the loader from this package, which returns a regular `Kandinsky6SRPipeline`:
 
 ```bash
-pip install "kandinsky-6-sr[gguf] @ git+https://github.com/kandinskylab/kandinsky-6-sr"
+pip install "kandinsky-6-sr @ git+https://github.com/kandinskylab/kandinsky-6-sr"
 ```
 
 ```python
@@ -104,7 +106,7 @@ pipe = load_gguf_pipeline(repo, hf_hub_download(repo, "Kandinsky-6.0-VSR-2.0-dis
 # then as above: offload, flex attention, compile, num_inference_steps=2
 ```
 
-The loader also frees 2.7 GiB of latent-upscaler weights that inference never uses. The x2 upscaler stores the x4-style backbone it was initialized from, but its `forward` runs only its own x2 path. The x2 and x4 outputs stay bit-identical, and one pipeline can still run both scales. Weights in GPU memory drop from 12.68 to 8.76 GiB. On an H100 the speed is the same as bf16. The output matches bf16 at 52.5 dB PSNR at x2 and 53.8 dB at x4; two bf16 runs agree at 53.5 dB. With the pipeline on the GPU, peak VRAM drops by those 3.9 GiB: from 35.16 to 31.29 GiB at x2 and from 49.45 to 45.58 GiB at x4. With model CPU offload the peak doesn't change, because the KVAE decode sets it. The [model card](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) has the measurements. A step-by-step version is in `notebooks/sr_inference_example_gguf.ipynb`. To export a bundle yourself, run `python -m kandinsky_sr.gguf.export --source <bundle-dir> --output <name>.gguf`.
+The loader also drops the unused latent-upscaler weights described above. Weights in GPU memory drop from 12.68 to 8.76 GiB. On an H100 the speed is the same as bf16. The output matches bf16 at 52.5 dB PSNR at x2 and 53.8 dB at x4; two bf16 runs agree at 53.5 dB. With the pipeline on the GPU, peak VRAM drops by those 3.9 GiB: from 35.16 to 31.29 GiB at x2 and from 49.45 to 45.58 GiB at x4. With model CPU offload the peak doesn't change, because the KVAE decode sets it. The [model card](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) has the measurements. A step-by-step version is in `notebooks/sr_inference_example_gguf.ipynb`. To export a bundle yourself, run `python -m kandinsky_sr.gguf.export --source <bundle-dir> --output <name>.gguf`.
 
 Optionally, compile the KVAE decoder with `pipe.vae.decoder.compile()`. The decode takes about 70% of the run, and compiling it makes the run about 30% faster: on an H100 x2 goes from 53.3 to 38.0 s and x4 from 174.2 to 120.5 s, with the output within run-to-run noise. The trade-off is higher peak VRAM, +10.5 GiB at x2 and +3.1 GiB at x4 with the pipeline on the GPU, and a first call that compiles for 11–12 minutes. These numbers were measured with the bf16 pipeline.
 
@@ -163,6 +165,18 @@ sr:
 The models are published as Diffusers bundles: one repository holds the SR DiT, the KVAE and the x2 / x4 latent upscalers, and `checkpoint_path` alone loads all three (downloaded into the HF cache on first use). Three bundles are available — the 2-step π-Flow distilled VSR 2.0 [Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) (recommended), the first π-Flow release VSR 1.0 [Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers), and the flow-matching teacher [Kandinsky-6.0-VSR-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers); a local copy of a bundle works the same way (`checkpoint_path: /path/to/bundle`).
 
 `vae_path` and `latent_upscaler_config` are only needed to take those models from somewhere else, e.g. `vae_path: kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers/vae`. All parameters: [Config parameters](#config-parameters-sr-section).
+
+#### GGUF in `kandy-sr`
+
+`checkpoint_path: kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF` runs the [GGUF Q8_0](#gguf-q8_0) bundle. The loader finds the `.gguf` file at the bundle root and keeps the block linears of the DiT in Q8_0. A local copy of the GGUF bundle works the same way. `kandy-sr` also frees the latent-upscaler weights that inference never uses, for every checkpoint. On an H100 with the default `split` KVAE, a 121-frame 864×480 clip gives:
+
+| `checkpoint_path` | Weights on GPU | Peak VRAM (x2 and x4) | Time x2 / x4 |
+|---|---:|---:|---:|
+| `...-Diffusers`, before freeing the unused upscaler weights | 15.45 GiB | 27.44 GiB | 43.9 / 145.3 s |
+| `...-Diffusers` | 12.75 GiB | 24.74 GiB | 44.2 / 145.1 s |
+| `...-GGUF` | 8.87 GiB | 20.86 GiB | 43.9 / 146.2 s |
+
+The tiled KVAE decode keeps the peak the same at x2 and x4. The native DiT holds its weights in fp32, so Q8_0 saves 3.9 GiB here instead of 1.2 GiB in Diffusers. The GGUF output matches the bf16 bundle at 53.2 dB PSNR at x2 and 54.3 dB at x4. Two runs of the bf16 bundle agree at 74.9 and 56.5 dB.
 
 #### 3. Run Inference
 
