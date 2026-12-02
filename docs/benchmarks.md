@@ -32,11 +32,15 @@ A 5 s clip at 864×480 and 24 fps (121 frames). Output: 1728×960 at x2 and 3456
 
 - `split` is the default `vae_backend`: a tiled, compiled KVAE.
 - `torch` is `--vae-backend torch`: a per-block compiled KVAE that decodes each tile whole (`decode_spatial_splits: 1`).
+- Both variants run the default `nabla: cutedsl` attention: NABLA mean-pools each 8×16 tile, picks the blocks by
+  top-cdf and runs FlexAttention with the flash-attn-4 CuteDSL backend (`BACKEND=FLASH`) at block 128. The rest of
+  the DiT runs eagerly.
 - Both variants free the latent-upscaler weights that inference never uses.
 
 Diffusers variants:
 
-- Both run with the pipeline on the GPU, `flex` attention and `compile_repeated_blocks`.
+- Both run with the pipeline on the GPU and `flex` attention: NABLA at block 64 on the default FlexAttention
+  backend. `compile_repeated_blocks` compiles the transformer blocks.
 - The bf16 rows call `drop_unused_upscaler_modules`; the GGUF loader does it on its own.
 - The compiled-decoder rows add `pipe.vae.decoder.compile()`.
 
