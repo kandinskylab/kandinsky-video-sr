@@ -12,13 +12,15 @@ Diffusers' GGUF layers on the CPU); nothing is mocked.
 Corner cases: the fp32-kept modules (time embeddings, pooled bias, output
 modulation) stay unquantized while the block modulation is quantized; non-block
 linears stay unquantized; a config or architecture mismatch; a missing
-quantizable weight; an existing or non-``.gguf`` output path.
+quantizable weight; an existing or non-``.gguf`` output path; a bundle without
+a latent upscaler (``from_pretrained`` stubbed, the transformer loaded for real).
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import gguf
 import pytest
@@ -27,9 +29,10 @@ from diffusers import Kandinsky6SRTransformer3DModel
 from diffusers.quantizers.gguf.utils import GGUFLinear, dequantize_gguf_tensor
 from safetensors.torch import load_file, save_file
 
+from kandinsky_sr.gguf import loader as gguf_loader
 from kandinsky_sr.gguf.export import export_transformer_gguf, main
 from kandinsky_sr.gguf.layout import GGUF_CONFIG_KEY, WEIGHTS_NAME
-from kandinsky_sr.gguf.loader import load_gguf_transformer
+from kandinsky_sr.gguf.loader import load_gguf_pipeline, load_gguf_transformer
 
 TINY_CONFIG = {
     "in_visual_dim": 4,
@@ -152,3 +155,18 @@ def test_cli_refuses_bad_output_paths(bundle: Path, tmp_path: Path, name: str) -
 
     with pytest.raises(ValueError, match="--output"):
         main(bundle, output)
+
+
+def test_pipeline_without_a_latent_upscaler_loads(
+    bundle: Path, gguf_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def from_pretrained(_model: Path, transformer: object, dtype: torch.dtype) -> SimpleNamespace:
+        del dtype
+        return SimpleNamespace(transformer=transformer, latent_upscaler=None)
+
+    monkeypatch.setattr(gguf_loader.Kandinsky6SRPipeline, "from_pretrained", from_pretrained)
+
+    pipeline = load_gguf_pipeline(bundle, gguf_file)
+
+    assert pipeline.latent_upscaler is None
+    assert isinstance(pipeline.transformer, Kandinsky6SRTransformer3DModel)

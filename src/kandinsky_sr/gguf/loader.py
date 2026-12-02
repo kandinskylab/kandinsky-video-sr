@@ -53,9 +53,9 @@ def diffusers_dtype(name: str) -> torch.dtype:
 def load_gguf_pipeline(model: str | Path, weights: str | Path) -> Kandinsky6SRPipeline:
     """The bf16 ``Kandinsky6SRPipeline`` of the bundle ``model`` with the GGUF transformer from ``weights``.
 
-    The VAE, the latent upscaler and the scheduler come from ``model``; only the
-    transformer is replaced. The latent-upscaler modules that no scale runs are
-    dropped (see :func:`kandinsky_sr.pipeline.diffusers_upscaler.drop_unused_upscaler_modules`).
+    The VAE, the latent upscaler (if the bundle has one) and the scheduler come
+    from ``model``; only the transformer is replaced. The latent-upscaler modules
+    that no scale runs are dropped (see :func:`kandinsky_sr.pipeline.diffusers_upscaler.drop_unused_upscaler_modules`).
     The pipeline stays on the CPU like ``from_pretrained``.
 
     Args:
@@ -67,6 +67,7 @@ def load_gguf_pipeline(model: str | Path, weights: str | Path) -> Kandinsky6SRPi
     """
     transformer = load_gguf_transformer(model, weights)
     pipeline = Kandinsky6SRPipeline.from_pretrained(model, transformer=transformer, dtype=COMPUTE_DTYPE)
-    dropped = drop_unused_upscaler_modules(pipeline.latent_upscaler)
-    logger.info("Dropped {} latent-upscaler modules that forward never calls", len(dropped))
+    if pipeline.latent_upscaler is not None:
+        dropped = drop_unused_upscaler_modules(pipeline.latent_upscaler)
+        logger.info("Dropped {} latent-upscaler modules that forward never calls", len(dropped))
     return pipeline
