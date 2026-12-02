@@ -65,6 +65,24 @@ Diffusers variants:
   keeps its weights in fp32 and the Q8_0 blocks replace them. In Diffusers it saves 1.2 GiB. The time per run is
   the same as with bf16.
 
+## Attention: `cutedsl` and `flex`
+
+`kandy-sr` runs NABLA attention with `nabla: cutedsl` by default. `nabla: flex` (`--nabla flex`) runs the block-64
+NABLA, the same kernel Diffusers uses. Same clip and node as above:
+
+| Bundle | KVAE | Next runs x2 / x4, `cutedsl` | Next runs x2 / x4, `flex` | First run x2 / x4, `cutedsl` | First run x2 / x4, `flex` |
+|---|---|---:|---:|---:|---:|
+| bf16 | `split` (default) | 43.9 / 146.1 s | **40.2 / 133.5 s** | 268 / 369 s | 276 / 362 s |
+| GGUF | `split` (default) | 43.8 / 146.3 s | **39.9 / 131.9 s** | 265 / 349 s | 269 / 367 s |
+| bf16 | `split`, `compile_vae: false` | 47.2 / 154.8 s | **42.6 / 139.7 s** | 148 / 254 s | 159 / 255 s |
+| GGUF | `split`, `compile_vae: false` | 47.0 / 153.7 s | **42.7 / 140.5 s** | 136 / 238 s | 153 / 251 s |
+
+- `flex` makes every run 9–10% faster with both bundles. Its first run is up to 17 s longer, and the peak VRAM is
+  the same.
+- The two kernels select different sparse blocks, so the outputs differ: `flex` matches `cutedsl` at 41.4 dB PSNR
+  at x2 (38.3 dB on the worst frame), while two `cutedsl` runs agree at 53.9 dB. PSNR does not say which one looks
+  better, so the default stays `cutedsl` until a visual comparison.
+
 ## Output quality
 
 The GGUF output matches the bf16 output at 53.2 dB PSNR at x2 and 54.3 dB at x4 in `kandy-sr`, and at 52.5 dB and
