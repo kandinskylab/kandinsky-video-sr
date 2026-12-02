@@ -117,6 +117,17 @@ class CommonOptions:
             ),
         ),
     ] = None
+    compile_vae: Annotated[
+        bool | None,
+        cyclopts.Parameter(
+            name="--compile-vae",
+            show_default=True,
+            help=(
+                "Compile the split KVAE kernels (default). --no-compile-vae keeps them eager: "
+                "a first run about two minutes shorter, slightly slower decodes after it."
+            ),
+        ),
+    ] = None
     nabla: Annotated[
         NablaBackend | None,
         cyclopts.Parameter(
@@ -271,6 +282,7 @@ def _prepare_common(options: CommonOptions) -> SRConfig:
         "latent_upscaler_config": options.latent_upscaler_config,
         "vae_backend": options.vae_backend,
         "nabla": options.nabla,
+        "compile_vae": options.compile_vae,
         "device": options.device,
         "num_steps": options.num_steps,
         "seed": options.seed,
@@ -361,10 +373,12 @@ def _run_sr(  # noqa: PLR0913 - CLI knobs stay explicit
     log_sampling_mode(sr_pipe, sr.num_steps)
     # One-time compile work happens here, outside the pipeline: flex/nabla
     # attention kernels and the KVAE decode for the base resolution this clip
-    # tiles into (or every trained base with --precompile-all-bases).
+    # tiles into (or every trained base with --precompile-all-bases). An eager
+    # KVAE (--no-compile-vae) has nothing to precompile.
     warmup(sr_pipe.dit, scale_factor_for(sr_pipe), sr.device)
-    bases = None if precompile_all_bases else [clip_base_resolution(sr_pipe, (video.shape[2], video.shape[3]))]
-    compile_vae_decode(sr_pipe, sr.device, bases=bases)
+    if sr.compile_vae:
+        bases = None if precompile_all_bases else [clip_base_resolution(sr_pipe, (video.shape[2], video.shape[3]))]
+        compile_vae_decode(sr_pipe, sr.device, bases=bases)
 
     tiling_scale, pre_upscale = resolve_scale_request(resolution_scale)
     if pre_upscale != 1.0:

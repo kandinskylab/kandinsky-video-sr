@@ -83,6 +83,7 @@ def test_split_vae_and_cutedsl_nabla_load_from_yaml(tmp_path: Path) -> None:
 
     assert sr.vae_backend == "split"
     assert sr.nabla == "cutedsl"
+    assert sr.compile_vae is True
 
 
 def test_missing_sr_section_raises(tmp_path: Path) -> None:
@@ -101,6 +102,7 @@ def test_defaults() -> None:
     assert sr.enabled is False
     assert sr.vae_backend == "split"
     assert sr.nabla == "cutedsl"
+    assert sr.compile_vae is True
 
 
 @pytest.mark.parametrize("scale", [2, 2.25, 4])
@@ -111,3 +113,10 @@ def test_resolution_scale_accepts_the_three_supported_values(scale: float) -> No
 def test_resolution_scale_rejects_other_values() -> None:
     with pytest.raises(ValidationError):
         SRConfig(resolution_scale=3)
+
+
+def test_eager_vae_is_refused_outside_the_split_backend() -> None:
+    """``compile_vae: false`` switches only the split KVAE kernels; other backends must not silently ignore it."""
+    assert SRConfig(compile_vae=False).vae_backend == "split"
+    with pytest.raises(ValueError, match="needs vae_backend: split"):
+        SRConfig(compile_vae=False, vae_backend="torch")

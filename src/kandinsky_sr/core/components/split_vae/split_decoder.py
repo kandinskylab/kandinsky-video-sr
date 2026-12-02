@@ -8,6 +8,7 @@ import torch
 from torch import nn, Tensor
 from torch.nn import functional as F
 
+from .compile_switch import split_compile
 from .vae_fused_norm import fused_spatial_norm
 from .vae_resize import spatial_nearest_2x, temporal_nearest_2x, require_channels_last_3d
 
@@ -53,7 +54,7 @@ class CausalConv3D(nn.Module):
             padding_mode=padding_mode or "replicate", dilation=dilation, **kwargs
         )
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def pad(self, x: Tensor) -> Tensor:
         output_shape = list(x.shape)
         output_shape[2] += self.t_pad
@@ -62,7 +63,7 @@ class CausalConv3D(nn.Module):
         output[:, :, self.t_pad:] = x
         return require_channels_last_3d(output) if self.preserve_layout else output
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def forward(self, x: Tensor) -> Tensor:
         if self.preserve_layout:
             x = require_channels_last_3d(x)
@@ -92,7 +93,7 @@ class RMSNorm(nn.Module):  # SplittedRMSNorm
         self.gamma = nn.Parameter(torch.ones(shape))
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else None
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def forward(self, x: Tensor, *, inplace=False) -> Tensor:
         if self.preserve_layout:
             x = require_channels_last_3d(x)
@@ -278,7 +279,7 @@ class SplitDecoder3D(nn.Module):
         configure_decoder_layout(self, True)
 
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_012(self, z):
         if self.preserve_layout:
             z = require_channels_last_3d(z)
@@ -374,7 +375,7 @@ class SplitDecoder3D(nn.Module):
             torch._dynamo.mark_static(z, dimension)
         return self._piece_3a_tensor(h, z, plan.steps)
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def _piece_3a_tensor(self, h, z, steps):
         if self.preserve_layout:
             h, z = require_channels_last_3d(h), require_channels_last_3d(z)
@@ -393,7 +394,7 @@ class SplitDecoder3D(nn.Module):
         h = self.up[0].block[0](h, z, origin, full_hw)
         return h[..., crop[0]:crop[1], crop[2]:crop[3]]
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_4(self, h, z):
         if self.preserve_layout:
             h, z = require_channels_last_3d(h), require_channels_last_3d(z)

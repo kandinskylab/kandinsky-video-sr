@@ -5,7 +5,8 @@ inert when SR is disabled, and it must register the loaded modules on the
 caller-provided offload handle under the names the stages use — that is the
 whole dependency-inversion contract with the K6 pipeline. How: the component
 loader and the pipeline class are monkeypatched, no weights or CUDA involved.
-Corner cases: disabled + force, missing checkpoint path, no latent upscaler.
+Corner cases: disabled + force, missing checkpoint path, no latent upscaler,
+``compile_vae`` on and off.
 """
 
 from __future__ import annotations
@@ -227,3 +228,15 @@ def test_block_offload_rejects_magi_before_loading(monkeypatch):
         factory.load_sr_pipeline(SRConfig(enabled=True, checkpoint_path="/bundle", vae_backend="magi"),
                                  "cuda:0", offload=handle)
     assert "components_kwargs" not in seen
+
+
+@pytest.mark.parametrize("compile_vae", [True, False])
+def test_compile_vae_sets_the_split_kvae_switch(monkeypatch: pytest.MonkeyPatch, compile_vae: bool) -> None:
+    _patch_loaders(monkeypatch, latent_upscaler=None)
+    seen: list[bool] = []
+    monkeypatch.setattr(factory, "set_split_compile", seen.append)
+    config = SRConfig(enabled=True, checkpoint_path="/dit", latent_upscaler_config="none", compile_vae=compile_vae)
+
+    factory.load_sr_pipeline(config, "cuda:0")
+
+    assert seen == [compile_vae]

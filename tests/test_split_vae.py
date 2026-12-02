@@ -11,6 +11,7 @@ import pytest
 import torch
 from torch import nn
 
+from kandinsky_sr.core.components.split_vae import compile_switch
 from kandinsky_sr.core.components.split_vae.adapter import SplitSRVAE
 from kandinsky_sr.core.components.split_vae.split_kvae import (
     _check_fitted_temporal,
@@ -162,3 +163,26 @@ def test_fitted_temporal_check_accepts_the_kernels_as_fit_or_cast_to_bf16(
     _check_fitted_temporal(fitted, {key: value.to(stored_dtype) for key, value in fit.items()}, prefix)
     with pytest.raises(ValueError, match="do not match"):
         _check_fitted_temporal(fitted, {key: value.to(torch.float16) for key, value in fit.items()}, prefix)
+
+
+@pytest.fixture
+def split_compile_state():
+    """Restore the process-wide split-KVAE compile switch after a test."""
+    yield compile_switch.SplitCompileState
+    compile_switch.set_split_compile(True)
+
+
+def test_split_compile_switch_picks_the_kernel_at_call_time(
+    monkeypatch: pytest.MonkeyPatch, split_compile_state: type
+) -> None:
+    """The switch is read on each call, so it works when set after the kernels were decorated at import."""
+    monkeypatch.setattr(
+        compile_switch.torch, "compile", lambda function, **kwargs: lambda *args: ("compiled", function(*args))
+    )
+    kernel = compile_switch.split_compile(lambda value: value + 1)
+    expected = 2
+
+    assert kernel(1) == ("compiled", expected)
+    compile_switch.set_split_compile(False)
+    assert kernel(1) == expected
+    assert split_compile_state.enabled is False

@@ -15,6 +15,8 @@ from safetensors.torch import load_file as safetensors_load_file
 
 import torch._inductor.config
 
+from .compile_switch import split_compile
+
 DEFAULT_TEMPORAL_ASSETS = Path(__file__).resolve().parent / "assets"
 
 def configure_split_compile():
@@ -27,7 +29,8 @@ def configure_split_compile():
     # else:
     #     torch._inductor.config.emulate_precision_casts = True
     os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-    torch.backends.cudnn.benchmark = True
+    # cudnn.benchmark stays off: on H100 it made no decode faster, and searching
+    # algorithms for every new tile shape added about a minute to the first call.
 
 
 def cast_tuple(t: Union[int, Tuple[int]], length: int = 1) -> Tuple[int]:
@@ -113,7 +116,7 @@ class CausalConv3D(nn.Module):
             padding_mode=padding_mode, dilation=dilation, **kwargs
         )
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def pad(self, x: Tensor) -> Tensor:
         output_shape = list(x.shape)
         output_shape[2] += self.t_pad
@@ -122,7 +125,7 @@ class CausalConv3D(nn.Module):
         output[:, :, self.t_pad:] = x
         return output
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def forward(self, x: Tensor) -> Tensor:
 
         out_size = list(x.shape)
@@ -150,7 +153,7 @@ class SplittedRMSNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(shape))
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else None
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def normalize(self, x: Tensor) -> Tensor:
         normalized = F.normalize(x, dim=1, eps=self.eps) * self.scale
         normalized = normalized * self.gamma
@@ -297,7 +300,7 @@ class SplitEncoder3D(nn.Module):
         )
         self.z_channels = z_channels
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_0(self, x: Tensor) -> Tensor:
         """conv_in + down[0] blocks + downsample"""
         x = x.to(memory_format=torch.channels_last_3d)
@@ -308,7 +311,7 @@ class SplitEncoder3D(nn.Module):
         x = self.down[0].downsample.spatial(x)   # M / 5
         return x  # 256, T, H//2, W//2
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_1(self, x: Tensor) -> Tensor:
         """down[1] blocks + spatial downsample → 512 channels"""
         x = self.down[0].downsample.linear(x)    # M / 5
@@ -317,13 +320,13 @@ class SplitEncoder3D(nn.Module):
         x = self.down[1].downsample.spatial(x)   # M / 2
         return x  # 512, (T-1)//2+1, H//4, W//4
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_1a(self, x: Tensor) -> Tensor:
         """down[1] temporal"""
         x = self.down[1].downsample.temporal(x)  # M / 4
         return x  # 512, (T-1)//4+1, H//4, W//4    
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_2(self, x: Tensor) -> Tensor:
         """Remaining levels + mid + output"""
         

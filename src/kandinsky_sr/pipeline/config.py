@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kandinsky_sr.pipeline.hub import is_hub_reference
 
@@ -59,6 +59,10 @@ class SRConfig(BaseModel):
     # "torch" (per-block/leaf torch.compile), or "magi" (MagiCompiler, needs the
     # `magi` extra). Split tiles encode and decode internally.
     vae_backend: VaeBackend = "split"
+    # Compile the split KVAE kernels (the default). False keeps them eager: the
+    # first run gets about two minutes shorter and every decode a little slower,
+    # which suits upscaling a single clip. Split backend only.
+    compile_vae: bool = True
     # Self-attention for nabla DiTs. "cutedsl" is the default: mean-pool each
     # 8×16 tile and run FlexAttention CuteDSL at block 128. It needs
     # flash-attn-4. When that package is missing the factory stays on "flex",
@@ -93,6 +97,13 @@ class SRConfig(BaseModel):
     # Delivery tier name, explicit WxH, or None to keep raw SR dimensions.
     target_resolution: str | None = None
     target_resize_mode: TargetResizeMode = "fit"
+
+    @model_validator(mode="after")
+    def eager_vae_needs_split_backend(self) -> SRConfig:
+        """``compile_vae: false`` switches the split KVAE kernels; other backends have their own compile setup."""
+        if not self.compile_vae and self.vae_backend != "split":
+            raise ValueError("compile_vae: false needs vae_backend: split")
+        return self
 
 
 PATH_FIELDS = ("checkpoint_path", "vae_path", "source_vae_path", "latent_upscaler_config")
