@@ -10,6 +10,7 @@ Schema: [`SRConfig`](../src/kandinsky_sr/pipeline/config.py). The same section w
 | `resolution_scale` | `2.25` | Total upscale factor: `2`, `4`, or `2.25` (x1.125 pixel pre-upscale + x2 tiling). |
 | `num_steps` | `5` | Denoising grid points per tile (N points = N−1 steps). Ignored by π-Flow-distilled checkpoints (they run at the trained nfe). |
 | `vae_backend` | `split` | KVAE compilation backend: `split` (tiled torch.compile KVAE; encode and decode tile internally, so `decode_spatial_splits` is forced to 1), `torch` (per-block torch.compile), or `magi` (MagiCompiler, needs the `magi` extra and separate compiler installation). |
+| `compile_vae` | `true` | Compile the `split` KVAE kernels (`--compile-vae` / `--no-compile-vae`). `false` keeps them eager: the first run gets about two minutes shorter, and each next run a few seconds slower. Use it to upscale a single clip; see [benchmarks.md](benchmarks.md). Needs `vae_backend: split`. |
 | `nabla` | `cutedsl` | Sparse self-attention. `cutedsl` mean-pools each 8×16 tile, takes top-cdf and runs FlexAttention CuteDSL at block 128 (needs flash-attn-4). Without that package the load stays on `flex`, the block-64 NABLA. |
 | `device` | `cuda:0` | CUDA device the pipeline runs on; `--device` overrides. |
 | `seed` | `42` | Noise seed (per-tile-chunk deterministic). |

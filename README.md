@@ -199,6 +199,8 @@ kandy-sr from-video --config sr_config.yaml --input lq.mp4 --output-dir outputs 
     --device "cuda:0" --resolution-scale 4 --vae-backend magi
 ```
 
+For a single clip, add `--no-compile-vae`: the KVAE then runs without compilation, so the first run gets about two minutes shorter and each next run a few seconds slower. [docs/benchmarks.md](docs/benchmarks.md) has the trade-off for every variant.
+
 `--config` can be replaced by the `KANDY_SR_CONFIG` env var; explicit CLI options override the YAML (`kandy-sr from-video --help` lists them).
 
 > **Note** (`vae_backend: magi`): if the run fails with `RuntimeError: CUDA driver error: invalid argument`, the MagiCompiler cache holds artifacts built for another GPU / torch build — point it at a fresh directory: `MAGI_COMPILE_CACHE_ROOT_DIR=/path/to/new_cache_dir kandy-sr ...`.
