@@ -58,7 +58,7 @@ For image enhancement and upscaling, see **Kandinsky ImageSR 2.0**.
     - [GGUF in `kandy-sr`](#gguf-in-kandy-sr)
     - [Run Inference](#3-run-inference)
 - [ComfyUI](#comfyui)
-- [Inference Time on H100](#inference-time-on-h100)
+- [Required Resources](#required-resources)
 - [Inference Pipeline](#inference-pipeline)
 - [License](#license)
 - [Citation](#citation)
@@ -223,17 +223,21 @@ Several equal-shaped clips go through in one call: pass `video` as a `[B, T, 3, 
 For ComfyUI, install [kandinsky6-sr](https://registry.comfy.org/nodes/kandinsky6-sr) through **ComfyUI Manager**, then restart ComfyUI.
 The `comfyui/` directory contains extension source code; no manual copying is needed — see the [setup guide](comfyui/README.md) and [manual model downloads](comfyui/README.md#manual-downloads).
 
-## Inference Time on H100
+## Required Resources
 
-This table predates the current defaults (`vae_backend: split_eager`, `nabla: flex`); [docs/benchmarks.md](docs/benchmarks.md) has VSR 2.0 numbers for every backend, with first-run times and peak VRAM.
+`kandy-sr` with its default settings (`vae_backend: split_eager`, `nabla: flex`) on one H100 80GB, upscaling a 5-second 864×480 clip (121 frames, 24 fps) to 1728×960 at x2 and 3456×1920 at x4:
 
-Measured with the 2-step distilled SR DiT of VSR 1.0 ([Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers); VSR 2.0 has the same architecture and step count) on a 5-second (121 frames, 24 fps) 768×512 clip, torch 2.10.0+cu128, with the compiled KVAE decode precompiled at load (`vae_backend: split`) and `--warmup`.
-The time covers the SR pass itself (whole-clip KVAE encode, per-tile latent upscale, DiT and KVAE decode, and Hanning-blend stitching), excluding model load, warmup, video reading and saving.
+| Model | Weights on GPU | Peak VRAM x2 / x4 | First run x2 / x4 | Next runs x2 / x4 |
+|---|---:|---:|---:|---:|
+| [VSR 2.0, bf16](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) | 12.75 GiB | 25.8 / 25.8 GiB | 159 / 255 s | 42.6 / 139.7 s |
+| [VSR 2.0, GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) | 8.87 GiB | 21.9 / 21.9 GiB | 153 / 251 s | 42.7 / 140.5 s |
+| [VSR 2.0, GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) with offload | 0.03 GiB | 16.3 / 16.3 GiB | 200 / 416 s | 93.1 / 302.5 s |
 
-| Input (W×H) | Scale | Output (W×H) | Tiles | Time |
-|:---:|:---:|:---:|:---:|:---:|
-| 768×512 | ×2 | 1536×1024 | 9 | 41 s |
-| 768×512 | ×4 | 3072×2048 | 25 | 118 s |
+- **Weights on GPU** is what the models keep on the GPU between calls. **Peak VRAM** is the peak PyTorch allocation during a call, and it already includes the weights.
+- **First run** is the model load plus the first call, with empty compile caches. **Next runs** is one more call in the same process.
+- **Offload** keeps the models in CPU memory and moves only the one the current stage runs (latent upscaler, DiT or KVAE) to the GPU. The `kandy-sr` CLI has no offload flag: an embedding application such as the Kandinsky 6 pipeline passes an offload handle to `load_sr_pipeline(..., offload=...)`. The row was measured with a simple module handle that moves the models for every tile, which makes each run about 2x slower.
+
+[docs/benchmarks.md](docs/benchmarks.md) covers every KVAE backend, both attention kernels and the Diffusers pipeline.
 
 ## Inference Pipeline
 
