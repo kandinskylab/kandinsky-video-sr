@@ -318,22 +318,37 @@ def fa4_installed() -> bool:
         return False
 
 
-def resolve_nabla_backend(requested: str) -> str:
-    """Return ``cutedsl`` only when flash-attn-4 is installed.
+CUTEDSL_CAPABILITY_MAJOR = 9
+
+
+def cutedsl_device_supported(device: torch.device) -> bool:
+    """True on SM90 (H100, H200), the only architecture this path was checked on.
+
+    The flash-attn-4 forward kernels for SM80 and SM120 take no block sparsity, and the
+    SM100 path was not checked against the masked reference.
+    """
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == CUTEDSL_CAPABILITY_MAJOR
+
+
+def resolve_nabla_backend(requested: str, device: torch.device) -> str:
+    """Return ``cutedsl`` only with flash-attn-4 installed and an SM90 ``device``.
 
     Otherwise the block-64 NABLA stays in place. Dense flash attention then
     uses flash-attn 2, when that package is installed.
     """
     if requested != "cutedsl":
         return requested
-    if fa4_installed():
-        return "cutedsl"
-    logger.warning(
-        "SR NABLA CuteDSL needs flash-attn-4 (module flash_attn.cute). "
-        "It is not installed, so attention stays on the block-64 NABLA. "
-        "Dense flash paths use flash-attn 2 when the flash extra is installed."
-    )
-    return "flex"
+    if not fa4_installed():
+        logger.info(
+            "SR NABLA CuteDSL needs flash-attn-4 (module flash_attn.cute, the flash4 extra). "
+            "It is not installed, so attention stays on the block-64 NABLA."
+        )
+        return "flex"
+    if not cutedsl_device_supported(device):
+        name = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
+        logger.info("SR NABLA CuteDSL runs on SM90 GPUs only; {} stays on the block-64 NABLA.", name)
+        return "flex"
+    return "cutedsl"
 
 
 def install_nabla_cutedsl() -> None:

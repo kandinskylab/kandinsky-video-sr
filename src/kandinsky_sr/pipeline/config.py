@@ -65,11 +65,11 @@ class SRConfig(BaseModel):
     # uncompiled), "torch" (whole-tile KVAE, per-block torch.compile) or "magi"
     # (MagiCompiler, needs the `magi` extra). See docs/config.md.
     vae_backend: VaeBackend = "split_eager"
-    # Self-attention for nabla DiTs. "flex" is the default: the block-64 NABLA
-    # (~10% faster on H100). "cutedsl" mean-pools each 8×16 tile and runs
-    # FlexAttention CuteDSL at block 128; it needs flash-attn-4, and without
-    # that package the factory stays on "flex".
-    nabla: NablaBackend = "flex"
+    # Self-attention for nabla DiTs. "cutedsl" is the default: it mean-pools
+    # each 8×16 tile and runs FlexAttention CuteDSL at block 128, ~13% faster
+    # than "flex" on H100. It needs flash-attn-4 and an SM90 GPU; otherwise
+    # the factory stays on "flex", the block-64 NABLA that Diffusers runs.
+    nabla: NablaBackend = "cutedsl"
     # CUDA device the pipeline runs on ("cuda:0", "cuda:1", ...). The CLI
     # --device option overrides it, like every other setting.
     device: str = "cuda:0"

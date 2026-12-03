@@ -126,12 +126,33 @@ def test_pool128_stays_close_to_sum() -> None:
     assert (pooled != summed).float().mean() < _MASK_DISAGREE
 
 
+_CUDA = torch.device("cuda:0")
+
+
 def test_cutedsl_falls_back_to_flex_without_fa4(monkeypatch) -> None:
+    monkeypatch.setattr(nabla_cutedsl, "cutedsl_device_supported", lambda _: True)
     monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: False)
-    assert nabla_cutedsl.resolve_nabla_backend("cutedsl") == "flex"
-    assert nabla_cutedsl.resolve_nabla_backend("flex") == "flex"
+    assert nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) == "flex"
+    assert nabla_cutedsl.resolve_nabla_backend("flex", _CUDA) == "flex"
     monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: True)
-    assert nabla_cutedsl.resolve_nabla_backend("cutedsl") == "cutedsl"
+    assert nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) == "cutedsl"
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [((9, 0), "cutedsl"), ((8, 0), "flex"), ((8, 9), "flex"), ((10, 0), "flex"), ((12, 0), "flex")],
+)
+def test_cutedsl_runs_only_on_sm90(monkeypatch, capability: tuple[int, int], expected: str) -> None:
+    """FA4 in the flash4 extra applies FlexAttention block sparsity on SM90; elsewhere it is unchecked or missing."""
+    monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "GPU")
+    assert nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) == expected
+
+
+def test_cutedsl_stays_on_flex_off_cuda(monkeypatch) -> None:
+    monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: True)
+    assert nabla_cutedsl.resolve_nabla_backend("cutedsl", torch.device("cpu")) == "flex"
 
 
 def test_install_points_sr_attention_at_cutedsl() -> None:

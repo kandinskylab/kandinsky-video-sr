@@ -152,8 +152,14 @@ def test_offload_loads_all_components_and_cold_lu_on_cpu(monkeypatch, strategy):
     monkeypatch.setattr(torch.cuda, "set_device", selected_devices.append)
     handle = RecordingOffload()
     handle.strategy = strategy
-    config = SRConfig(enabled=True, checkpoint_path="/bundle", lu_load_scales=("2x",),
-                      vae_backend="torch", decode_segment_frames=4, decode_spatial_splits=2)
+    config = SRConfig(
+        enabled=True,
+        checkpoint_path="/bundle",
+        lu_load_scales=("2x",),
+        vae_backend="torch",
+        decode_segment_frames=4,
+        decode_spatial_splits=2,
+    )
     factory.load_sr_pipeline(config, "cuda:3", offload=handle)
     assert seen["components_kwargs"]["device"] == "cpu"
     assert seen["components_kwargs"]["lu_load_scales"] == ("2x",)
@@ -200,6 +206,7 @@ def test_cutedsl_nabla_is_installed_before_load(monkeypatch):
 
     monkeypatch.setattr(factory, "load_sr_components", fake_load_components)
     monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.fa4_installed", lambda: True)
+    monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.cutedsl_device_supported", lambda _: True)
     monkeypatch.setattr(
         "kandinsky_sr.core.components.model.nabla_cutedsl.install_nabla_cutedsl",
         fake_install,
@@ -225,6 +232,7 @@ def test_block_offload_rejects_magi_before_loading(monkeypatch):
     handle = RecordingOffload()
     handle.strategy = "block"
     with pytest.raises(ValueError, match="Magi graphs"):
-        factory.load_sr_pipeline(SRConfig(enabled=True, checkpoint_path="/bundle", vae_backend="magi"),
-                                 "cuda:0", offload=handle)
+        factory.load_sr_pipeline(
+            SRConfig(enabled=True, checkpoint_path="/bundle", vae_backend="magi"), "cuda:0", offload=handle
+        )
     assert "components_kwargs" not in seen

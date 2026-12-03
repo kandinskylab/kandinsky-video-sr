@@ -100,7 +100,7 @@ def test_defaults() -> None:
     assert sr.resolution_scale == DEFAULT_RESOLUTION_SCALE
     assert sr.enabled is False
     assert sr.vae_backend == "split_eager"
-    assert sr.nabla == "flex"
+    assert sr.nabla == "cutedsl"
 
 
 @pytest.mark.parametrize("scale", [2, 2.25, 4])
