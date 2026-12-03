@@ -73,7 +73,7 @@ Kandinsky 6.0 VSR ships in 🧨 Diffusers starting from v0.42.0:
 pip install "diffusers>=0.42.0" transformers accelerate
 ```
 
-`transformers` and `accelerate` are required: without `transformers` Diffusers exposes `Kandinsky6SRPipeline` only as a placeholder that fails on `from_pretrained`, and without `accelerate` the transformer cannot keep its fp32 modules while loading.
+Both `transformers` and `accelerate` are required to load the pipeline.
 
 > [!IMPORTANT]
 > With the distilled checkpoints, always pass `num_inference_steps=2`. They are distilled for exactly 2 model evaluations per tile, but `Kandinsky6SRPipeline` defaults to 4 steps (the flow-matching setting) and does not take the step count from the bundle, so leaving the argument out runs the model off its trained schedule. `kandy-sr` and the ComfyUI nodes read it from the bundle and need nothing extra.
@@ -102,7 +102,7 @@ output = pipe(
 export_to_video(output.frames[0], "lq_sr.mp4", fps=24)
 ```
 
-With this package installed, `drop_unused_upscaler_modules(pipe.latent_upscaler)` (from `kandinsky_sr.pipeline.diffusers_upscaler`) frees 2.7 GiB of latent-upscaler weights that inference never uses; call it right after `from_pretrained`. The x2 upscaler stores the x4-style backbone it was initialized from, but its `forward` runs only its own x2 path. The x2 and x4 outputs stay bit-identical, and one pipeline can still run both scales. With the pipeline on the GPU the peak drops from 35.16 to 32.46 GiB at x2 and from 49.45 to 46.75 GiB at x4. The pruned pipeline is for inference only: don't `save_pretrained` it, because the saved latent upscaler would lack those weights.
+With this package installed, call `drop_unused_upscaler_modules(pipe.latent_upscaler)` (from `kandinsky_sr.pipeline.diffusers_upscaler`) right after `from_pretrained`: it frees 2.7 GiB of latent-upscaler weights that inference never uses, and the outputs stay bit-identical. The pruned pipeline is for inference only: don't `save_pretrained` it.
 
 The Diffusers pipeline is video-only; mux the source audio back in if you need it. A step-by-step version is in `notebooks/sr_inference_example_diffusers.ipynb`. See the [Diffusers Kandinsky 6 docs](https://huggingface.co/docs/diffusers/main/en/api/pipelines/kandinsky6#video-super-resolution) for details.
 
@@ -123,34 +123,32 @@ pipe = load_gguf_pipeline(repo, hf_hub_download(repo, "Kandinsky-6.0-VSR-2.0-dis
 # then as above: offload, flex attention, compile, num_inference_steps=2
 ```
 
-The loader also drops the unused latent-upscaler weights described above. Weights in GPU memory drop from 12.68 to 8.76 GiB. On an H100 the speed is the same as bf16. The output matches bf16 at 52.5 dB PSNR at x2 and 53.8 dB at x4; two bf16 runs agree at 53.5 dB. With the pipeline on the GPU, peak VRAM drops by those 3.9 GiB: from 35.16 to 31.29 GiB at x2 and from 49.45 to 45.58 GiB at x4. With model CPU offload the peak doesn't change, because the KVAE decode sets it. The [model card](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) has the measurements. A step-by-step version is in `notebooks/sr_inference_example_gguf.ipynb`.
+The loader also frees the unused latent-upscaler weights. Weights on the GPU drop from 12.68 to 8.76 GiB, the speed stays the same, and the output matches bf16 within run-to-run noise. A step-by-step version is in `notebooks/sr_inference_example_gguf.ipynb`.
 
-Optionally, compile the KVAE decoder with `pipe.vae.decoder.compile()`. The decode takes about 70% of the run, and compiling it makes each next run about 30% faster: on an H100 x2 goes from 53.1 to 37.5 s and x4 from 172.7 to 120.9 s, with the output within run-to-run noise. The trade-off is higher peak VRAM, +9.3 GiB at x2 and +1.9 GiB at x4 with the pipeline on the GPU, and a first run of 15–17 minutes instead of 1.5–3.5. It pays off only when one process upscales many clips.
-
-[docs/benchmarks.md](docs/benchmarks.md) compares the bf16 and GGUF bundles in Diffusers and in `kandy-sr`: weights on the GPU, peak VRAM, the time of a warmed-up run, and the time of the first run with its compilation.
+To upscale many clips in one process, `pipe.vae.decoder.compile()` makes each next run about 30% faster, at the cost of more peak VRAM and a 15–17 minute first run; see [docs/benchmarks.md](docs/benchmarks.md).
 
 The model also runs in [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/api/vllm_omni/diffusion/models/kandinsky6_sr/), [SGLang](https://docs.sglang.io/cookbook/diffusion/Kandinsky/Kandinsky6-SR) and [FastVideo](https://haoailab.com/FastVideo/inference/kandinsky6_sr/).
 
 ### Manual setup (this repository)
 
-The `kandy-sr` CLI and the `kandinsky_sr` package run the same bundles with extra speedups (NABLA CuteDSL, tiled `split` / MagiCompiler KVAE), audio passthrough, delivery-resolution resizing and ComfyUI nodes.
+The `kandy-sr` CLI and the `kandinsky_sr` package run the same bundles with a tiled KVAE that keeps peak VRAM flat at x2 and x4, audio passthrough, delivery-resolution resizing and ComfyUI nodes.
 
 #### 1. Install
 
-Install the base package from GitHub. The default KVAE backend is the tiled, uncompiled `split_eager` VAE, and NABLA attention defaults to the block-64 kernel (`nabla: flex`). `nabla: cutedsl` runs FlexAttention CuteDSL at block 128 and needs flash-attn-4:
+Install the package from GitHub. The `[flash4]` extra adds flash-attn-4, which the optional `nabla: cutedsl` attention needs:
 
 ```bash
 pip install "kandinsky-6-sr[flash4] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
 # CUDA 13: pip install "kandinsky-6-sr[flash4-cu13] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
 ```
 
-`flash-attn-4` provides `flash_attn.cute`, which FlexAttention `BACKEND=FLASH` imports. If that extra cannot be installed, install flash-attn 2 instead. NABLA then uses the block-64 kernel, and the dense flash paths use FA2:
+If flash-attn-4 cannot be installed, use flash-attn 2 instead:
 
 ```bash
 pip install "kandinsky-6-sr[flash] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
 ```
 
-In a checkout, `just setup` does the same: it installs flash-attn-4 (the `flash4-cu13` extra on CUDA 13) and falls back to flash-attn 2 when that install fails.
+In a checkout, `just setup` installs flash-attn-4 and falls back to flash-attn 2.
 
 <details>
 <summary>[Optional] MagiCompiler KVAE backend (<code>vae_backend: magi</code>, Linux with NVIDIA CUDA)</summary>
@@ -187,13 +185,18 @@ sr:
   device: cuda:0
 ```
 
-The models are published as Diffusers bundles: one repository holds the SR DiT, the KVAE and the x2 / x4 latent upscalers, and `checkpoint_path` alone loads all three (downloaded into the HF cache on first use). Three bundles are available — the 2-step π-Flow distilled VSR 2.0 [Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) (recommended), the first π-Flow release VSR 1.0 [Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers), and the flow-matching teacher [Kandinsky-6.0-VSR-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers); a local copy of a bundle works the same way (`checkpoint_path: /path/to/bundle`).
+One Diffusers bundle holds the SR DiT, the KVAE and the x2 / x4 latent upscalers, so `checkpoint_path` alone loads all three (downloaded into the HF cache on first use; a local copy works the same way). Available bundles:
+
+- [Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers): VSR 2.0, 2-step π-Flow distilled (recommended);
+- [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF): the same model with a Q8_0 transformer, see [below](#gguf-in-kandy-sr);
+- [Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers): VSR 1.0, the first π-Flow release;
+- [Kandinsky-6.0-VSR-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers): the flow-matching teacher.
 
 `vae_path` and `latent_upscaler_config` are only needed to take those models from somewhere else, e.g. `vae_path: kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers/vae`. All parameters: [Config parameters](docs/config.md).
 
 #### GGUF in `kandy-sr`
 
-`checkpoint_path: kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF` runs the [GGUF Q8_0](#gguf-q8_0) bundle. The loader finds the `.gguf` file at the bundle root and keeps the block linears of the DiT in Q8_0. A local copy of the GGUF bundle works the same way. `kandy-sr` also frees the latent-upscaler weights that inference never uses, for every checkpoint. With the GGUF bundle, the default `split_eager` KVAE peaks at 21.9 GiB at both x2 and x4, against 25.8 GiB with the bf16 bundle. Memory, speed and first-run times of every variant are in [docs/benchmarks.md](docs/benchmarks.md).
+`checkpoint_path: kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF` runs the [GGUF Q8_0](#gguf-q8_0) bundle: the loader finds the `.gguf` file at the bundle root and keeps the DiT block linears in Q8_0. Its memory is in [Required Resources](#required-resources).
 
 #### 3. Run Inference
 
@@ -205,7 +208,7 @@ kandy-sr from-video --config sr_config.yaml --input lq.mp4 --output-dir outputs 
     --device "cuda:0" --resolution-scale 4
 ```
 
-By default the KVAE runs without compilation (`vae_backend: split_eager`), which keeps the first run short. To upscale many clips in one process, add `--vae-backend split`: the first run gets about two minutes longer, and each next run a few seconds faster. All backends are explained in [docs/config.md](docs/config.md#kvae-backends). [docs/benchmarks.md](docs/benchmarks.md) has the trade-off for every variant.
+To upscale many clips in one process, add `--vae-backend split`: the first run gets about two minutes longer and each next run a few seconds faster. All backends are in [docs/config.md](docs/config.md#kvae-backends).
 
 `--config` can be replaced by the `KANDY_SR_CONFIG` env var; explicit CLI options override the YAML (`kandy-sr from-video --help` lists them).
 
@@ -220,7 +223,7 @@ result = sr_pipeline(video=frames_tchw_uint8, source_video="lq.mp4", save_path="
 
 Several equal-shaped clips go through in one call: pass `video` as a `[B, T, 3, H, W]` tensor (or a list of clips) and `save_path` / `source_video` as lists — see `notebooks/sr_batch_inference_example.ipynb`.
 
-`load_sr_pipeline` also accepts an `SRConfig`; pass `offload=` (any `kandinsky_sr.core.utils.offload.OffloadHandle`) to let the host pipeline manage module residency — the DiT, KVAE and latent upscaler are registered as `dit`, `vae`, `latent_upscaler`.
+`load_sr_pipeline` also accepts an `SRConfig` and an `offload=` handle, see [Required Resources](#required-resources).
 
 ## ComfyUI
 
@@ -239,7 +242,7 @@ The `comfyui/` directory contains extension source code; no manual copying is ne
 
 - **Weights on GPU** is what the models keep on the GPU between calls. **Peak VRAM** is the peak PyTorch allocation during a call, and it already includes the weights.
 - **First run** is the model load plus the first call, with empty compile caches. **Next runs** is one more call in the same process.
-- **Offload** keeps the models in CPU memory and moves only the one the current stage runs (latent upscaler, DiT or KVAE) to the GPU. The `kandy-sr` CLI has no offload flag: an embedding application such as the Kandinsky 6 pipeline passes an offload handle to `load_sr_pipeline(..., offload=...)`. The row was measured with a simple module handle that moves the models for every tile, which makes each run about 2x slower.
+- **Offload** keeps the models in CPU memory and moves only the one the current stage runs (latent upscaler, DiT or KVAE) to the GPU. The `kandy-sr` CLI has no offload flag: an embedding application such as the Kandinsky 6 pipeline passes any `kandinsky_sr.core.utils.offload.OffloadHandle` to `load_sr_pipeline(..., offload=...)`, which registers the modules as `dit`, `vae` and `latent_upscaler`. The row was measured with a simple module handle that moves the models for every tile, which makes each run about 2x slower.
 
 [docs/benchmarks.md](docs/benchmarks.md) covers every KVAE backend, both attention kernels and the Diffusers pipeline.
 
