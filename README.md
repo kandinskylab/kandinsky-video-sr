@@ -49,6 +49,7 @@ For image enhancement and upscaling, see **Kandinsky ImageSR 2.0**.
 
 ## Contents
 
+- [Models](#models)
 - [Getting Started](#-getting-started)
   - [Diffusers](#diffusers)
     - [GGUF Q8_0](#gguf-q8_0)
@@ -63,6 +64,17 @@ For image enhancement and upscaling, see **Kandinsky ImageSR 2.0**.
 - [License](#license)
 - [Citation](#citation)
 
+## Models
+
+Each model is a Diffusers bundle: one repository holds the SR DiT, the KVAE and the x2 / x4 latent upscalers.
+
+| Model | Version | Transformer | Sampling |
+|---|---|---|---|
+| [Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) (recommended) | VSR 2.0 | bf16 | π-Flow, 2 steps |
+| [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) | VSR 2.0 | GGUF Q8_0 | π-Flow, 2 steps |
+| [Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers) | VSR 1.0 | bf16 | π-Flow, 2 steps |
+| [Kandinsky-6.0-VSR-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers) | teacher | bf16 | flow matching |
+
 ## 🚀 Getting Started
 
 ### Diffusers
@@ -76,7 +88,7 @@ pip install "diffusers>=0.42.0" transformers accelerate
 Both `transformers` and `accelerate` are required to load the pipeline.
 
 > [!IMPORTANT]
-> With the distilled checkpoints, always pass `num_inference_steps=2`. They are distilled for exactly 2 model evaluations per tile, but `Kandinsky6SRPipeline` defaults to 4 steps (the flow-matching setting) and does not take the step count from the bundle, so leaving the argument out runs the model off its trained schedule. `kandy-sr` and the ComfyUI nodes read it from the bundle and need nothing extra.
+> With the π-Flow models from [Models](#models), always pass `num_inference_steps=2`. They are distilled for exactly 2 model evaluations per tile, but `Kandinsky6SRPipeline` defaults to 4 steps (the flow-matching setting) and does not take the step count from the bundle, so leaving the argument out runs the model off its trained schedule. `kandy-sr` and the ComfyUI nodes read it from the bundle and need nothing extra.
 
 ```python
 import torch
@@ -185,12 +197,7 @@ sr:
   device: cuda:0
 ```
 
-One Diffusers bundle holds the SR DiT, the KVAE and the x2 / x4 latent upscalers, so `checkpoint_path` alone loads all three (downloaded into the HF cache on first use; a local copy works the same way). Available bundles:
-
-- [Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers): VSR 2.0, 2-step π-Flow distilled (recommended);
-- [Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF): the same model with a Q8_0 transformer, see [below](#gguf-in-kandy-sr);
-- [Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers): VSR 1.0, the first π-Flow release;
-- [Kandinsky-6.0-VSR-5s-Diffusers](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers): the flow-matching teacher.
+`checkpoint_path` takes any bundle from [Models](#models), as a Hub repo id (downloaded into the HF cache on first use) or a local copy. It loads the DiT, the KVAE and the latent upscalers at once.
 
 `vae_path` and `latent_upscaler_config` are only needed to take those models from somewhere else, e.g. `vae_path: kandinskylab/Kandinsky-6.0-VSR-5s-Diffusers/vae`. All parameters: [Config parameters](docs/config.md).
 
