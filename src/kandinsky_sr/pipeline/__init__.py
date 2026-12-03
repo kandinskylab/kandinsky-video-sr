@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from importlib.metadata import version
+
 from .factory import load_sr_pipeline
 
-__version__ = "1.1.0"
+__version__ = version("kandinsky-6-sr")
 
 __all__ = ["load_sr_pipeline"]
