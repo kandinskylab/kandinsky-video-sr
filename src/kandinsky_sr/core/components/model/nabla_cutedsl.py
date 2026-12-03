@@ -210,22 +210,45 @@ def nabla_topcdf(  # noqa: PLR0913 — document lengths ride with the mask knobs
     return mask
 
 
+def keep_every_token(batch: Tensor, head: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
+    """Token mask that keeps everything, written so torch does not see it as the default noop.
+
+    FlexAttention ``BACKEND=FLASH`` (torch 2.11) passes the block lists to the kernel only when the
+    mask graph is not the default ``full`` op. With :func:`noop_mask` it silently runs dense attention.
+    Every kept block is full, so the kernel never evaluates this function.
+    """
+    return q_idx >= 0
+
+
 def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMask:
-    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask."""
+    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask.
+
+    Every kept block goes into the full-block lists and none into the partial ones. FLASH
+    needs full blocks to apply block sparsity, and both backends then skip the token mask.
+    The query-side lists only serve the backward pass, so they are not built.
+    """
     counts = mask.sum(dim=-1).to(torch.int32)
     columns = mask.shape[-1]
     index = torch.arange(columns, device=mask.device).view(1, 1, 1, columns).expand_as(mask)
     filled = index.masked_fill(~mask, columns)
     indices = filled.gather(-1, filled.argsort(-1)).to(torch.int32)
-    return BlockMask.from_kv_blocks(counts, indices, BLOCK_SIZE=block_size, mask_mod=None)
+    return BlockMask.from_kv_blocks(
+        torch.zeros_like(counts),
+        indices,
+        counts,
+        indices,
+        BLOCK_SIZE=block_size,
+        mask_mod=keep_every_token,
+        compute_q_blocks=False,
+    )
 
 
-_CUTEDSL_KERNEL = {"BACKEND": "FLASH", "BLOCK_M": ATTN_BLOCK, "BLOCK_N": ATTN_BLOCK}
+CUTEDSL_KERNEL = {"BACKEND": "FLASH", "BLOCK_M": ATTN_BLOCK, "BLOCK_N": ATTN_BLOCK}
 
 
 def flex_cutedsl(query: Tensor, key: Tensor, value: Tensor, block_mask: BlockMask) -> Tensor:
     """FlexAttention on the CuteDSL Flash kernel. Both block sizes are 128."""
-    return flex_attention(query, key, value, block_mask=block_mask, kernel_options=_CUTEDSL_KERNEL)
+    return flex_attention(query, key, value, block_mask=block_mask, kernel_options=CUTEDSL_KERNEL)
 
 
 @torch.compiler.disable  # the S/128 score matmul is not splittable under dynamic compile
@@ -279,7 +302,7 @@ def attention_flex_cutedsl(  # noqa: PLR0913
     )
     from kandinsky_sr.core.components.model.nn import flex  # noqa: PLC0415
 
-    out = flex(query, key, value, block_mask=block_mask, kernel_options=_CUTEDSL_KERNEL)
+    out = flex(query, key, value, block_mask=block_mask, kernel_options=CUTEDSL_KERNEL)
     out = out.transpose(1, 2).squeeze(0).contiguous().flatten(-2, -1)
     if return_sparsity:
         sparsity = 100.0 * (1 - (1 - block_mask.sparsity() / 100) * (sparse_params["visual_seqlens"].shape[0] - 1))
