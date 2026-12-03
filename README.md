@@ -152,15 +152,15 @@ pip install "kandinsky-6-sr[flash] @ git+https://github.com/kandinskylab/kandins
 
 In a checkout, `just setup` does the same: it installs flash-attn-4 (the `flash4-cu13` extra on CUDA 13) and falls back to flash-attn 2 when that install fails.
 
-With the MagiCompiler KVAE backend (`vae_backend: magi`, Linux with NVIDIA CUDA):
+<details>
+<summary>[Optional] MagiCompiler KVAE backend (<code>vae_backend: magi</code>, Linux with NVIDIA CUDA)</summary>
 
-The `[magi]` extra installs the supporting dependencies. MagiCompiler itself is
-not available on PyPI and must be installed separately from its `v1.1.0` Git tag
+The default `split_eager` backend needs none of this. The `[magi]` extra installs the supporting dependencies.
+MagiCompiler itself is not available on PyPI and must be installed separately from its `v1.1.0` Git tag
 (the older `v1.0.0` is not compatible):
 
 ```bash
 pip install "kandinsky-6-sr[magi] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
-# pip install "kandinsky-6-sr[magi]"
 pip install "setuptools>=61.0" wheel versioningit
 pip install --no-build-isolation "magi_compiler @ git+https://github.com/SandAI-org/MagiCompiler.git@v1.1.0"
 ```
@@ -168,8 +168,14 @@ pip install --no-build-isolation "magi_compiler @ git+https://github.com/SandAI-
 Install the system Graphviz executable as well (Ubuntu/Debian: `sudo apt install graphviz`).
 In a checkout, `just setup-magi` installs both the extra and MagiCompiler.
 For a locally built wheel, replace the first command with
-`pip install "./dist/kandinsky_6_sr-1.0.0-py3-none-any.whl[magi]"`.
-Select `vae_backend: magi` in the config to enable it.
+`pip install "./dist/kandinsky_6_sr-<version>-py3-none-any.whl[magi]"`.
+Select `vae_backend: magi` in the config (or pass `--vae-backend magi`) to enable it.
+
+If a run fails with `RuntimeError: CUDA driver error: invalid argument`, the MagiCompiler cache holds artifacts built
+for another GPU / torch build. Point it at a fresh directory:
+`MAGI_COMPILE_CACHE_ROOT_DIR=/path/to/new_cache_dir kandy-sr ...`.
+
+</details>
 
 #### 2. Setup config
 
@@ -196,14 +202,12 @@ kandy-sr from-video --config sr_config.yaml --input lq.mp4 --output-dir outputs
 
 # any config value can be overridden from the CLI, e.g. the GPU and x4 upscale
 kandy-sr from-video --config sr_config.yaml --input lq.mp4 --output-dir outputs \
-    --device "cuda:0" --resolution-scale 4 --vae-backend magi
+    --device "cuda:0" --resolution-scale 4
 ```
 
 By default the KVAE runs without compilation (`vae_backend: split_eager`), which keeps the first run short. To upscale many clips in one process, add `--vae-backend split`: the first run gets about two minutes longer, and each next run a few seconds faster. All backends are explained in [docs/config.md](docs/config.md#kvae-backends). [docs/benchmarks.md](docs/benchmarks.md) has the trade-off for every variant.
 
 `--config` can be replaced by the `KANDY_SR_CONFIG` env var; explicit CLI options override the YAML (`kandy-sr from-video --help` lists them).
-
-> **Note** (`vae_backend: magi`): if the run fails with `RuntimeError: CUDA driver error: invalid argument`, the MagiCompiler cache holds artifacts built for another GPU / torch build — point it at a fresh directory: `MAGI_COMPILE_CACHE_ROOT_DIR=/path/to/new_cache_dir kandy-sr ...`.
 
 From Python (see `notebooks/sr_inference_example.ipynb`):
 
