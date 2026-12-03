@@ -206,7 +206,7 @@ def _two_document_mask() -> torch.Tensor:
 
 
 def test_block_mask_keeps_every_block_as_full() -> None:
-    """FLASH drops the block lists when only partial blocks carry them, so kept blocks go in as full."""
+    """FLASH applies block sparsity only through full blocks; partial blocks with a real mask raise in torch 2.11."""
     mask = _two_document_mask()
     block_mask = block_mask_from_dense(mask)
     assert int(block_mask.kv_num_blocks.sum()) == 0

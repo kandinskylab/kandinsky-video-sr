@@ -19,7 +19,7 @@ from typing import Any
 import torch
 from loguru import logger
 from torch import Tensor
-from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from torch.nn.attention.flex_attention import BlockMask
 
 POOL_BLOCK = 64
 ATTN_BLOCK = 128
@@ -225,8 +225,11 @@ def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMa
     """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask.
 
     Every kept block goes into the full-block lists and none into the partial ones. FLASH
-    needs full blocks to apply block sparsity, and both backends then skip the token mask.
-    The query-side lists only serve the backward pass, so they are not built.
+    needs full blocks to apply block sparsity, and the compiled kernels (FLASH and Triton)
+    then never evaluate the token mask. That mask keeps every token, so uncompiled
+    ``flex_attention`` and its math fallback read the mask as dense: run this block mask
+    only through the compiled ``flex`` of the SR DiT. The query-side lists only serve the
+    backward pass, so they are not built.
     """
     counts = mask.sum(dim=-1).to(torch.int32)
     columns = mask.shape[-1]
@@ -247,11 +250,6 @@ def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMa
 CUTEDSL_KERNEL = {"BACKEND": "FLASH", "BLOCK_M": ATTN_BLOCK, "BLOCK_N": ATTN_BLOCK}
 
 
-def flex_cutedsl(query: Tensor, key: Tensor, value: Tensor, block_mask: BlockMask) -> Tensor:
-    """FlexAttention on the CuteDSL Flash kernel. Both block sizes are 128."""
-    return flex_attention(query, key, value, block_mask=block_mask, kernel_options=CUTEDSL_KERNEL)
-
-
 @torch.compiler.disable  # the S/128 score matmul is not splittable under dynamic compile
 def sr_nabla_block_mask(  # noqa: PLR0913 — document lengths ride with the mask knobs
     query: Tensor,
@@ -261,7 +259,7 @@ def sr_nabla_block_mask(  # noqa: PLR0913 — document lengths ride with the mas
     sta: tuple[int, int, int] | None = (11, 7, 7),
     seqlens: Tensor | None = None,
 ) -> BlockMask:
-    """Block mask the SR DiT can hand to :func:`flex_cutedsl`."""
+    """Block mask for :func:`attention_flex_cutedsl`, which runs it on the CuteDSL Flash kernel."""
     mask = nabla_topcdf(query, key, shape, threshold, sta, seqlens)
     return block_mask_from_dense(mask, ATTN_BLOCK)
 
