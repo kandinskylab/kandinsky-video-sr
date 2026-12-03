@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from huggingface_hub import snapshot_download
+from huggingface_hub.errors import DryRunError
 from loguru import logger
 
 from kandinsky_sr.pipeline.diffusers_bundle import (
@@ -115,8 +116,36 @@ def download_bundle_component(repo_id: str, component: str) -> Path | None:
         return None
     root = download_hf_repo(repo_id, (MODEL_INDEX, *COMPONENT_FILE_PATTERNS[component]))
     if component == TRANSFORMER and not has_safetensors_weights(root / TRANSFORMER):
-        download_hf_repo(repo_id, ROOT_GGUF_PATTERNS, SUBFOLDER_PATTERNS)
+        download_root_gguf(repo_id)
     return root / component
+
+
+def download_root_gguf(repo_id: str) -> None:
+    """Fetch the one GGUF file at the root of a GGUF bundle repo.
+
+    The matching files are listed before anything is downloaded, so a repo with
+    several GGUF variants is refused without fetching any of them. Offline the
+    listing is impossible, and the cached root GGUF files are used instead.
+
+    Raises:
+        ValueError: If the repo root holds more than one GGUF file.
+    """
+    try:
+        planned = snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=list(ROOT_GGUF_PATTERNS),
+            ignore_patterns=list(SUBFOLDER_PATTERNS),
+            dry_run=True,
+        )
+    except DryRunError:
+        download_hf_repo(repo_id, ROOT_GGUF_PATTERNS, SUBFOLDER_PATTERNS)
+        return
+    names = sorted(info.filename for info in planned)
+    if len(names) > 1:
+        msg = f"{repo_id} holds several GGUF files at its root ({names}); keep one per bundle"
+        raise ValueError(msg)
+    if names:
+        download_hf_repo(repo_id, tuple(names))
 
 
 def resolve_component_dir(value: str, component: str) -> Path | None:
