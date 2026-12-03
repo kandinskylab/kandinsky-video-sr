@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import importlib.util
+
 import pytest
 import torch
 from torch.nn.attention.flex_attention import noop_mask
@@ -127,6 +130,22 @@ def test_pool128_stays_close_to_sum() -> None:
 
 
 _CUDA = torch.device("cuda:0")
+
+
+def missing_distribution(name: str) -> str:
+    raise importlib.metadata.PackageNotFoundError(name)
+
+
+def test_flash_attn_2_does_not_count_as_fa4(monkeypatch: pytest.MonkeyPatch) -> None:
+    """flash-attn 2.8 installs its own flash_attn.cute without block sparsity; only flash-attn-4 enables cutedsl."""
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: object())
+    monkeypatch.setattr(importlib.metadata, "version", missing_distribution)
+    assert not nabla_cutedsl.fa4_installed()
+
+
+def test_flash_attn_4_distribution_enables_cutedsl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "4.0.0b39")
+    assert nabla_cutedsl.fa4_installed()
 
 
 def test_cutedsl_falls_back_to_flex_without_fa4(monkeypatch) -> None:

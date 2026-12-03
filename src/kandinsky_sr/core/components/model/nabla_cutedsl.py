@@ -12,7 +12,7 @@ this path. The factory does that when ``sr.nabla`` is ``cutedsl``.
 
 from __future__ import annotations
 
-import importlib.util
+import importlib.metadata
 from typing import Any
 
 import torch
@@ -310,12 +310,21 @@ def attention_flex_cutedsl(  # noqa: PLR0913
     return out
 
 
+FA4_DISTRIBUTION = "flash-attn-4"
+
+
 def fa4_installed() -> bool:
-    """True when FlexAttention ``BACKEND=FLASH`` can import ``flash_attn.cute``."""
+    """True when the flash-attn-4 distribution is installed.
+
+    flash-attn 2.8 ships a ``flash_attn.cute`` package as well, without the block-sparse
+    kernels FlexAttention ``BACKEND=FLASH`` imports, so the module alone does not tell the
+    two apart. With flash-attn 2 the FLASH backend fails on the first attention call.
+    """
     try:
-        return importlib.util.find_spec("flash_attn.cute") is not None
-    except (ImportError, ValueError):
+        importlib.metadata.version(FA4_DISTRIBUTION)
+    except importlib.metadata.PackageNotFoundError:
         return False
+    return True
 
 
 CUTEDSL_CAPABILITY_MAJOR = 9
@@ -340,7 +349,7 @@ def resolve_nabla_backend(requested: str, device: torch.device) -> str:
         return requested
     if not fa4_installed():
         logger.info(
-            "SR NABLA CuteDSL needs flash-attn-4 (module flash_attn.cute, the flash4 extra). "
+            "SR NABLA CuteDSL needs flash-attn-4 (the flash4 extra; flash-attn 2 does not count). "
             "It is not installed, so attention stays on the block-64 NABLA."
         )
         return "flex"
