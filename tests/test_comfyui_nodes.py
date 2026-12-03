@@ -218,8 +218,13 @@ def test_registration_is_idempotent_and_preserves_foreign_models(native):
         assert installed({}, "") == {"foreign": True}
 
 
-def _patcher_with_dit(**attributes):
-    return SimpleNamespace(model=SimpleNamespace(diffusion_model=SimpleNamespace(**attributes)))
+def _patcher_with_dit(image_model="kandinsky6_sr", **attributes):
+    return SimpleNamespace(
+        model=SimpleNamespace(
+            diffusion_model=SimpleNamespace(**attributes),
+            model_config=SimpleNamespace(unet_config={"image_model": image_model}),
+        )
+    )
 
 
 def test_diffusion_model_loader_reads_sampling_from_the_bundle(native, make_bundle: BundleFactory):
@@ -240,6 +245,17 @@ def test_diffusion_model_loader_leaves_foreign_models_alone(native, tmp_path):
         native.register.register()
         assert native.sd.load_diffusion_model(str(tmp_path / "other.safetensors")) is foreign
     assert not hasattr(foreign.model.diffusion_model, "k6_sr_sampling")
+
+
+def test_diffusion_model_loader_leaves_other_kandinsky6_dits_alone(native, tmp_path):
+    # The Kandinsky 6 text-to-video DiT (kandinsky6 node pack) has ``n_grid`` too, and its Diffusers bundle has no
+    # ``sr_params``: reading SR sampling settings from it used to fail the whole load.
+    other = _patcher_with_dit(image_model="kandinsky6", n_grid=PIFLOW_GRID_POINTS)
+    weights = tmp_path / "Kandinsky-6.0-Lite-Diffusers" / "transformer" / WEIGHTS_NAME
+    with mock.patch.object(native.sd, "load_diffusion_model", mock.Mock(return_value=other)):
+        native.register.register()
+        assert native.sd.load_diffusion_model(str(weights), model_options={}) is other
+    assert not hasattr(other.model.diffusion_model, "k6_sr_sampling")
 
 
 @pytest.mark.parametrize("n_grid", [1, 10])
