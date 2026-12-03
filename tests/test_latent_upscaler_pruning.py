@@ -11,8 +11,10 @@ real forward passes before and after; nothing is mocked.
 
 Corner cases: the ``private_full`` x2 entry still builds a view of the shared
 second stage it no longer runs, so freed children must stay readable as
-``None``; a second call finds nothing to free; a NATTEN motion-attention
-upscaler cannot run on ``meta``, so it keeps every module instead of failing.
+``None``; a second call finds nothing to free; a motion-attention upscaler
+whose probe cannot run (NATTEN refuses ``meta`` with ``RuntimeError``, an SDPA
+kernel larger than the probe raises ``ValueError``) keeps every module
+instead of failing to load.
 """
 
 from __future__ import annotations
@@ -57,15 +59,28 @@ X2_LAYOUT: dict[str, Any] = {
     "x2_tail_mode": "private_full",
 }
 LAYOUTS = {"2x": X2_LAYOUT, "4x": X4_LAYOUT}
-NATTEN_MOTION_LAYOUT: dict[str, Any] = {
-    **X4_LAYOUT,
-    "stage_channels": None,
-    "motion_attention": {
-        "backend": "natten",
-        "after_mid_blocks": (1,),
-        "spatial_kernel_size": 3,
-        "temporal_offsets": (-1, 1),
-        "num_heads": 1,
+MOTION_LAYOUTS: dict[str, dict[str, Any]] = {
+    "natten": {
+        **X4_LAYOUT,
+        "stage_channels": None,
+        "motion_attention": {
+            "backend": "natten",
+            "after_mid_blocks": (1,),
+            "spatial_kernel_size": 3,
+            "temporal_offsets": (-1, 1),
+            "num_heads": 1,
+        },
+    },
+    "sdpa_kernel_above_probe": {
+        **X4_LAYOUT,
+        "stage_channels": None,
+        "motion_attention": {
+            "backend": "sdpa",
+            "after_mid_blocks": (1,),
+            "spatial_kernel_size": 17,
+            "temporal_offsets": (-1, 1),
+            "num_heads": 1,
+        },
     },
 }
 FREED = {
@@ -134,8 +149,9 @@ def test_a_second_call_frees_nothing() -> None:
     assert drop_unused_modules(upscaler, config) == []
 
 
-def test_an_upscaler_the_probe_cannot_run_keeps_every_module() -> None:
-    config = MultiScaleModelConfig(**NATTEN_MOTION_LAYOUT)
+@pytest.mark.parametrize("layout", sorted(MOTION_LAYOUTS))
+def test_an_upscaler_the_probe_cannot_run_keeps_every_module(layout: str) -> None:
+    config = MultiScaleModelConfig(**MOTION_LAYOUTS[layout])
     upscaler = build_upsampler(config).eval()
     upscaler.target_scale = "4x"
     children = dict(upscaler.named_children())

@@ -55,7 +55,7 @@ def unused_children(model: nn.Module, run: Callable[[], object]) -> list[str]:
     """
     try:
         called = called_children(model, run)
-    except (RuntimeError, NotImplementedError) as error:
+    except Exception as error:  # freeing is only a memory saving, never worth a failed load
         logger.warning("{}: probe forward failed, keeping every module: {}", type(model).__name__, error)
         return []
     return [name for name, _ in model.named_children() if name not in called]
