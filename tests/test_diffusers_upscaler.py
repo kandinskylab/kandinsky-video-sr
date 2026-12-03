@@ -9,7 +9,8 @@ How: a tiny seeded ``Kandinsky6SRLatentUpscalerBank`` on the CPU, real forward
 passes before and after; nothing is mocked.
 
 Corner cases: x2 then x4 on the same pruned bank, the x4 model's own unused
-auxiliary head, a second call that finds nothing left to drop.
+auxiliary head, freed modules staying readable as ``None``, a second call that
+finds nothing left to drop.
 """
 
 from __future__ import annotations
@@ -76,6 +77,7 @@ def test_only_modules_forward_never_calls_are_dropped(bank: Kandinsky6SRLatentUp
     assert set(dropped) == {f"_models.0.{name}" for name in X2_BACKBONE} | {"_models.1.mid_output_head"}
     x2, x4 = bank._models
     assert {name for name, _ in x2.named_children()} == {"mid_input_proj", "x2_branch"}
+    assert all(getattr(x2, name) is None for name in X2_BACKBONE)
     assert {"input_proj", "pre_blocks", "post_blocks", "output_proj"} <= {name for name, _ in x4.named_children()}
 
 

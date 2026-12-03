@@ -102,7 +102,7 @@ output = pipe(
 export_to_video(output.frames[0], "lq_sr.mp4", fps=24)
 ```
 
-With this package installed, `drop_unused_upscaler_modules(pipe.latent_upscaler)` (from `kandinsky_sr.pipeline.diffusers_upscaler`) frees 2.7 GiB of latent-upscaler weights that inference never uses; call it right after `from_pretrained`. The x2 upscaler stores the x4-style backbone it was initialized from, but its `forward` runs only its own x2 path. The x2 and x4 outputs stay bit-identical, and one pipeline can still run both scales. With the pipeline on the GPU the peak drops from 35.16 to 32.46 GiB at x2 and from 49.45 to 46.75 GiB at x4.
+With this package installed, `drop_unused_upscaler_modules(pipe.latent_upscaler)` (from `kandinsky_sr.pipeline.diffusers_upscaler`) frees 2.7 GiB of latent-upscaler weights that inference never uses; call it right after `from_pretrained`. The x2 upscaler stores the x4-style backbone it was initialized from, but its `forward` runs only its own x2 path. The x2 and x4 outputs stay bit-identical, and one pipeline can still run both scales. With the pipeline on the GPU the peak drops from 35.16 to 32.46 GiB at x2 and from 49.45 to 46.75 GiB at x4. The pruned pipeline is for inference only: don't `save_pretrained` it, because the saved latent upscaler would lack those weights.
 
 The Diffusers pipeline is video-only; mux the source audio back in if you need it. A step-by-step version is in `notebooks/sr_inference_example_diffusers.ipynb`. See the [Diffusers Kandinsky 6 docs](https://huggingface.co/docs/diffusers/main/en/api/pipelines/kandinsky6#video-super-resolution) for details.
 

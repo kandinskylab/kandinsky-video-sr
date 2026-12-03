@@ -14,7 +14,7 @@ from kandinsky_sr.core.algo.checkpoint import load, validate_local_path
 from kandinsky_sr.core.algo.safetensors_io import is_safetensors_path, load_safetensors_state_dict
 from kandinsky_sr.core.components.latent_upscaler.config import ModelConfig
 from kandinsky_sr.core.components.latent_upscaler.model.factory import build_upsampler
-from kandinsky_sr.core.utils.module_probe import unused_children
+from kandinsky_sr.core.utils.module_probe import meta_probe_latents, unused_children
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
@@ -22,8 +22,6 @@ if TYPE_CHECKING:
 
 
 SUPPORTED_TARGET_SCALES = ("2x", "4x")
-PROBE_FRAMES = 2
-PROBE_SIZE = 8
 
 
 class LatentUpscalerBank(torch.nn.ModuleDict):
@@ -186,7 +184,7 @@ def drop_unused_modules(upscaler: nn.Module, model_conf: ModelConfig) -> list[st
     with torch.device("meta"):
         replica = build_upsampler(model_conf).eval()
     replica.target_scale = upscaler.target_scale  # type: ignore[assignment]
-    probe = torch.empty(1, model_conf.in_channels, PROBE_FRAMES, PROBE_SIZE, PROBE_SIZE, device="meta")
+    probe = meta_probe_latents(model_conf.in_channels)
     unused = unused_children(replica, partial(run_latent_upscaler, replica, probe))
     freed = [name for name in unused if getattr(upscaler, name) is not None]
     for name in freed:

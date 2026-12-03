@@ -16,17 +16,14 @@ from functools import partial
 import torch
 from diffusers import Kandinsky6SRLatentUpscalerBank
 
-from kandinsky_sr.core.utils.module_probe import unused_children
-
-PROBE_FRAMES = 2
-PROBE_SIZE = 8
+from kandinsky_sr.core.utils.module_probe import meta_probe_latents, unused_children
 
 
 def unused_bank_children(bank: Kandinsky6SRLatentUpscalerBank) -> list[str]:
     """Qualified names of the per-scale models' children that no scale's ``forward`` calls."""
     with torch.device("meta"):
         replica = Kandinsky6SRLatentUpscalerBank.from_config(bank.config)
-    probe = torch.empty(1, bank.config.in_channels, PROBE_FRAMES, PROBE_SIZE, PROBE_SIZE, device="meta")
+    probe = meta_probe_latents(bank.config.in_channels)
     return [
         f"_models.{index}.{name}"
         for index, model in enumerate(replica._models)
@@ -35,19 +32,25 @@ def unused_bank_children(bank: Kandinsky6SRLatentUpscalerBank) -> list[str]:
 
 
 def drop_unused_upscaler_modules(bank: Kandinsky6SRLatentUpscalerBank) -> list[str]:
-    """Delete the bank's never-called modules in place; outputs of every scale stay bit-identical.
+    """Free the bank's never-called modules in place; outputs of every scale stay bit-identical.
+
+    Each freed module is set to ``None``, as the native loader does, so the
+    attribute still exists for code that only reads it. The bank no longer
+    holds those weights: ``save_pretrained`` on the pruned pipeline writes a
+    latent upscaler that the full ``Kandinsky6SRLatentUpscalerBank`` cannot
+    load again, so save or share the original bundle instead.
 
     Args:
         bank: The pipeline's latent-upscaler bank, before it is moved to the GPU or offloaded.
 
     Returns:
-        The qualified names of the deleted modules (empty when nothing is left to drop).
+        The qualified names of the freed modules (empty when nothing is left to free).
     """
     dropped = []
     for name in unused_bank_children(bank):
         owner, _, child = name.rpartition(".")
         model = bank.get_submodule(owner)
-        if hasattr(model, child):
-            delattr(model, child)
+        if getattr(model, child, None) is not None:
+            setattr(model, child, None)
             dropped.append(name)
     return dropped

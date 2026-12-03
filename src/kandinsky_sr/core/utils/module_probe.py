@@ -15,6 +15,16 @@ import torch
 from loguru import logger
 from torch import nn
 
+# Small enough to cost nothing, large enough for every stage of the released
+# upscaler layouts to run on ``meta``.
+PROBE_FRAMES = 2
+PROBE_SIZE = 8
+
+
+def meta_probe_latents(in_channels: int) -> torch.Tensor:
+    """A tiny ``[1, C, T, H, W]`` latent clip on ``meta`` to run a latent upscaler through without memory."""
+    return torch.empty(1, in_channels, PROBE_FRAMES, PROBE_SIZE, PROBE_SIZE, device="meta")
+
 
 def called_children(model: nn.Module, run: Callable[[], object]) -> set[str]:
     """Names of ``model``'s direct children with any module running during ``run()``.
