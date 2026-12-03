@@ -147,7 +147,7 @@ The `kandy-sr` CLI and the `kandinsky_sr` package run the same bundles with a ti
 
 #### 1. Install
 
-Install the package from GitHub. The `[flash4]` extra adds flash-attn-4, which the optional `nabla: cutedsl` attention needs:
+Install the package from GitHub. The `[flash4]` extra adds flash-attn-4, which the default `nabla: cutedsl` attention needs on H100 and H200. Without it, or on other GPUs, `kandy-sr` runs the slower `nabla: flex`:
 
 ```bash
 pip install "kandinsky-6-sr[flash4] @ git+https://github.com/kandinskylab/kandinsky-video-sr"
@@ -239,17 +239,17 @@ The `comfyui/` directory contains extension source code; no manual copying is ne
 
 ## Required Resources
 
-`kandy-sr` with its default settings (`vae_backend: split_eager`, `nabla: flex`) on one H100 80GB, upscaling a 5-second 864×480 clip (121 frames, 24 fps) to 1728×960 at x2 and 3456×1920 at x4:
+`kandy-sr` with its default settings (`vae_backend: split_eager`, `nabla: cutedsl`) on one H100 80GB, upscaling a 5-second 864×480 clip (121 frames, 24 fps) to 1728×960 at x2 and 3456×1920 at x4:
 
 | Model | Weights on GPU | Peak VRAM x2 / x4 | First run x2 / x4 | Next runs x2 / x4 |
 |---|---:|---:|---:|---:|
-| [VSR 2.0, bf16](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) | 12.75 GiB | 25.8 / 25.8 GiB | 159 / 255 s | 42.6 / 139.7 s |
-| [VSR 2.0, GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) | 8.87 GiB | 21.9 / 21.9 GiB | 153 / 251 s | 42.7 / 140.5 s |
-| [VSR 2.0, GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) with offload | 0.03 GiB | 16.3 / 16.3 GiB | 200 / 416 s | 93.1 / 302.5 s |
+| [VSR 2.0, bf16](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) | 12.75 GiB | 25.8 / 25.8 GiB | 134 / 219 s | 37.9 / 123.2 s |
+| [VSR 2.0, GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) | 8.87 GiB | 21.9 / 21.9 GiB | 120 / 210 s | 37.4 / 124.4 s |
+| [VSR 2.0, GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF) with offload | 0.03 GiB | 16.3 / 16.3 GiB | 179 / 377 s | 88.2 / 286.8 s |
 
 - **Weights on GPU** is what the models keep on the GPU between calls. **Peak VRAM** is the peak PyTorch allocation during a call, and it already includes the weights.
 - **First run** is the model load plus the first call, with empty compile caches. **Next runs** is one more call in the same process.
-- **Offload** keeps the models in CPU memory and moves only the one the current stage runs (latent upscaler, DiT or KVAE) to the GPU. The `kandy-sr` CLI has no offload flag: an embedding application such as the Kandinsky 6 pipeline passes any `kandinsky_sr.core.utils.offload.OffloadHandle` to `load_sr_pipeline(..., offload=...)`, which registers the modules as `dit`, `vae` and `latent_upscaler`. The row was measured with a simple module handle that moves the models for every tile, which makes each run about 2x slower.
+- **Offload** keeps the models in CPU memory and moves only the one the current stage runs (latent upscaler, DiT or KVAE) to the GPU. The `kandy-sr` CLI has no offload flag: an embedding application such as the Kandinsky 6 pipeline passes any `kandinsky_sr.core.utils.offload.OffloadHandle` to `load_sr_pipeline(..., offload=...)`, which registers the modules as `dit`, `vae` and `latent_upscaler`. The row was measured with a simple module handle that moves the models for every tile, which makes each run about 2.3 times slower.
 
 [docs/benchmarks.md](docs/benchmarks.md) covers every KVAE backend, both attention kernels and the Diffusers pipeline.
 
