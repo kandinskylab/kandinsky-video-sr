@@ -176,6 +176,7 @@ def test_each_stage_uses_comfy_model_management(native):
 def test_nabla_choice_is_scoped_to_a_patcher_clone(native, use_nabla):
     model = torch.nn.Module()
     model.diffusion_model = SimpleNamespace(n_grid=1)
+    model.model_config = SimpleNamespace(unet_config={"image_model": "kandinsky6_sr"})
     patcher_type = native.nodes.comfy.model_patcher.ModelPatcher
     original = patcher_type(model, torch.device("cpu"), torch.device("cpu"))
     original.model_options["transformer_options"]["foreign_option"] = "preserved"
@@ -247,15 +248,25 @@ def test_diffusion_model_loader_leaves_foreign_models_alone(native, tmp_path):
     assert not hasattr(foreign.model.diffusion_model, "k6_sr_sampling")
 
 
-def test_diffusion_model_loader_leaves_other_kandinsky6_dits_alone(native, tmp_path):
+def test_diffusion_model_loader_leaves_other_kandinsky6_dits_alone(native, make_bundle: BundleFactory):
     # The Kandinsky 6 text-to-video DiT (kandinsky6 node pack) has ``n_grid`` too, and its Diffusers bundle has no
-    # ``sr_params``: reading SR sampling settings from it used to fail the whole load.
+    # ``sr_params``: reading SR sampling settings from it used to fail the whole load with KeyError.
     other = _patcher_with_dit(image_model="kandinsky6", n_grid=PIFLOW_GRID_POINTS)
-    weights = tmp_path / "Kandinsky-6.0-Lite-Diffusers" / "transformer" / WEIGHTS_NAME
+    transformer_dir = make_bundle("piflow", name="Kandinsky-6.0-Lite-Diffusers") / "transformer"
+    config = json.loads((transformer_dir / "config.json").read_text(encoding="utf-8"))
+    del config["sr_params"]
+    (transformer_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    weights = transformer_dir / WEIGHTS_NAME
     with mock.patch.object(native.sd, "load_diffusion_model", mock.Mock(return_value=other)):
         native.register.register()
         assert native.sd.load_diffusion_model(str(weights), model_options={}) is other
     assert not hasattr(other.model.diffusion_model, "k6_sr_sampling")
+
+
+def test_upscale_node_rejects_other_kandinsky6_dits(native):
+    other = _patcher_with_dit(image_model="kandinsky6", n_grid=PIFLOW_GRID_POINTS)
+    with pytest.raises(ValueError, match="not a Kandinsky6 SR diffusion model"):
+        native.nodes.Kandinsky6VSRUpscale().upscale(other, None, None, 42, 5, 1)
 
 
 @pytest.mark.parametrize("n_grid", [1, 10])

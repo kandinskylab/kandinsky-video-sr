@@ -9,7 +9,7 @@ import comfy.supported_models
 from .bundle_sampling import attach_bundle_sampling
 from .checkpoint_keys import native_dit_state
 from .sr_contract import DIT_CONFIG, PIFLOW_N_GRID
-from .supported_model import SR_IMAGE_MODEL, Kandinsky6SR
+from .supported_model import SR_IMAGE_MODEL, Kandinsky6SR, is_sr_model
 
 _WRAPPER_MARKER = "_kandinsky6_sr_detector"
 _SR_MARKER_KEYS = (
@@ -105,18 +105,12 @@ def _sr_detector(current):
     return detect_unet_config
 
 
-def _is_sr_model(model):
-    """Whether ``model`` is this pack's SR DiT: other Kandinsky 6 DiTs (text-to-video) also have ``n_grid``."""
-    model_config = getattr(model.model, "model_config", None)
-    return getattr(model_config, "unet_config", {}).get("image_model") == SR_IMAGE_MODEL
-
-
 def _bundle_aware_loader(current):
     """``Load Diffusion Model`` knows only the weights path: read the SR sampling settings beside it."""
 
     def load_diffusion_model(unet_path, *args, **kwargs):
         model = current(unet_path, *args, **kwargs)
-        if _is_sr_model(model):
+        if is_sr_model(model):
             attach_bundle_sampling(model, unet_path)
         return model
 

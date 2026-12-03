@@ -41,6 +41,7 @@ from .runtime.pipeline.tile_grid import compute_tile_grid_even
 from .runtime.pipeline.upscale_utils import pre_upscale_video, resolve_scale_request
 from .runtime.pipeline.video_io import clip_to_aligned_frames, resample_to_target_fps
 from .sr_contract import ATTENTION_CONFIG, DIT_CONFIG, RESOLUTIONS, RUN_DEFAULTS, SR_COMMON, TARGET_RESOLUTIONS, VAE
+from .supported_model import is_sr_model
 
 SR_MODEL_DIR = os.path.join(folder_paths.models_dir, "kandinsky6", "sr")
 SR_MODEL_FOLDER = "kandinsky6_sr"
@@ -543,7 +544,7 @@ class Kandinsky6VSRUpscale:
     ):
         if scale not in _SCALES:
             raise ValueError(f"Unknown SR scale {scale!r}.")
-        if not hasattr(sr_model.model.diffusion_model, "n_grid"):
+        if not is_sr_model(sr_model):
             raise ValueError("sr_model is not a Kandinsky6 SR diffusion model.")
 
         sr_model = sr_model.clone()
