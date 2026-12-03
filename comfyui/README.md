@@ -10,11 +10,12 @@ This extension does not replace ComfyUI's PyTorch installation.
 
 ## Install
 
-Once the Registry version is available:
-
 1. Open **ComfyUI Manager** and its custom-node list.
-2. Search for `kandinsky6-sr` (publisher `kandinskylab`) and click **Install**.
+2. Search for `kandinsky6-sr` (publisher `kandinskylab`), pick a released version and click **Install**.
 3. Restart ComfyUI, then follow **Models** and **Run** below.
+
+Do not pick **nightly**: it clones the whole repository, where the extension lives in `comfyui/`,
+so ComfyUI finds no `__init__.py` in `custom_nodes/kandinsky6-sr/` and skips the extension.
 
 Alternatively, with [comfy-cli](https://docs.comfy.org/comfy-cli/getting-started)
 and ComfyUI Manager installed:
@@ -25,7 +26,7 @@ comfy --workspace /path/to/ComfyUI node install kandinsky6-sr
 
 Replace `/path/to/ComfyUI` with your ComfyUI folder and restart after installation.
 
-For manual installation, clone `kandinskylab/kandinsky-6-sr` outside `custom_nodes/`,
+For manual installation, clone [`kandinskylab/kandinsky-video-sr`](https://github.com/kandinskylab/kandinsky-video-sr) outside `custom_nodes/`,
 copy the contents of `comfyui/` into `ComfyUI/custom_nodes/kandinsky6-sr/`, then run with
 **ComfyUI's Python** and restart:
 
