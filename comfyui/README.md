@@ -11,7 +11,9 @@ This extension does not replace ComfyUI's PyTorch installation.
 ## Install
 
 1. Open **ComfyUI Manager** and its custom-node list.
-2. Search for `kandinsky6-sr` (publisher `kandinskylab`), pick a released version and click **Install**.
+2. Search for `Kandinsky6`: the pack is listed as **Kandinsky6 SR** by `kandinskylab`
+   (the Manager's search does not match the ID `kandinsky6-sr`).
+   Pick a released version and click **Install**.
 3. Restart ComfyUI, then follow **Models** and **Run** below.
 
 Do not pick **nightly**: it clones the whole repository, where the extension lives in `comfyui/`,
