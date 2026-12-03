@@ -13,6 +13,7 @@ this path. The factory does that when ``sr.nabla`` is ``cutedsl``.
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 from typing import Any
 
 import torch
@@ -314,17 +315,22 @@ FA4_DISTRIBUTION = "flash-attn-4"
 
 
 def fa4_installed() -> bool:
-    """True when the flash-attn-4 distribution is installed.
+    """True when the flash-attn-4 distribution is installed and ``flash_attn.cute`` is importable.
 
     flash-attn 2.8 ships a ``flash_attn.cute`` package as well, without the block-sparse
     kernels FlexAttention ``BACKEND=FLASH`` imports, so the module alone does not tell the
-    two apart. With flash-attn 2 the FLASH backend fails on the first attention call.
+    two apart. The metadata alone is not enough either: both distributions write to
+    ``flash_attn/cute``, and uninstalling one can leave the other's metadata without its
+    files. The module check is the one torch runs before it picks FLASH.
     """
     try:
         importlib.metadata.version(FA4_DISTRIBUTION)
     except importlib.metadata.PackageNotFoundError:
         return False
-    return True
+    try:
+        return importlib.util.find_spec("flash_attn.cute") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 CUTEDSL_CAPABILITY_MAJOR = 9

@@ -143,8 +143,16 @@ def test_flash_attn_2_does_not_count_as_fa4(monkeypatch: pytest.MonkeyPatch) -> 
     assert not nabla_cutedsl.fa4_installed()
 
 
-def test_flash_attn_4_distribution_enables_cutedsl(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_flash_attn_4_metadata_without_module_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uninstalling flash-attn 2 after flash-attn-4 removes the shared flash_attn/cute files, not FA4's metadata."""
     monkeypatch.setattr(importlib.metadata, "version", lambda _: "4.0.0b39")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: None)
+    assert not nabla_cutedsl.fa4_installed()
+
+
+def test_flash_attn_4_distribution_and_module_enable_cutedsl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "4.0.0b39")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: object())
     assert nabla_cutedsl.fa4_installed()
 
 
