@@ -15,6 +15,8 @@ from safetensors.torch import load_file as safetensors_load_file
 
 import torch._inductor.config
 
+from .compile_switch import split_compile
+
 DEFAULT_TEMPORAL_ASSETS = Path(__file__).resolve().parent / "assets"
 
 def configure_split_compile():
@@ -27,7 +29,8 @@ def configure_split_compile():
     # else:
     #     torch._inductor.config.emulate_precision_casts = True
     os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-    torch.backends.cudnn.benchmark = True
+    # cudnn.benchmark stays off: on H100 it made no decode faster, and searching
+    # algorithms for every new tile shape added about a minute to the first call.
 
 
 def cast_tuple(t: Union[int, Tuple[int]], length: int = 1) -> Tuple[int]:
@@ -113,7 +116,7 @@ class CausalConv3D(nn.Module):
             padding_mode=padding_mode, dilation=dilation, **kwargs
         )
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def pad(self, x: Tensor) -> Tensor:
         output_shape = list(x.shape)
         output_shape[2] += self.t_pad
@@ -122,7 +125,7 @@ class CausalConv3D(nn.Module):
         output[:, :, self.t_pad:] = x
         return output
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def forward(self, x: Tensor) -> Tensor:
 
         out_size = list(x.shape)
@@ -150,7 +153,7 @@ class SplittedRMSNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(shape))
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else None
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def normalize(self, x: Tensor) -> Tensor:
         normalized = F.normalize(x, dim=1, eps=self.eps) * self.scale
         normalized = normalized * self.gamma
@@ -297,7 +300,7 @@ class SplitEncoder3D(nn.Module):
         )
         self.z_channels = z_channels
 
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_0(self, x: Tensor) -> Tensor:
         """conv_in + down[0] blocks + downsample"""
         x = x.to(memory_format=torch.channels_last_3d)
@@ -308,7 +311,7 @@ class SplitEncoder3D(nn.Module):
         x = self.down[0].downsample.spatial(x)   # M / 5
         return x  # 256, T, H//2, W//2
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_1(self, x: Tensor) -> Tensor:
         """down[1] blocks + spatial downsample → 512 channels"""
         x = self.down[0].downsample.linear(x)    # M / 5
@@ -317,13 +320,13 @@ class SplitEncoder3D(nn.Module):
         x = self.down[1].downsample.spatial(x)   # M / 2
         return x  # 512, (T-1)//2+1, H//4, W//4
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_1a(self, x: Tensor) -> Tensor:
         """down[1] temporal"""
         x = self.down[1].downsample.temporal(x)  # M / 4
         return x  # 512, (T-1)//4+1, H//4, W//4    
     
-    @torch.compile(dynamic=True, fullgraph=False)
+    @split_compile
     def piece_2(self, x: Tensor) -> Tensor:
         """Remaining levels + mid + output"""
         
@@ -656,7 +659,10 @@ def read_kvae_state(path: str) -> Dict[str, Tensor]:
 
 
 def _check_fitted_temporal(fitted_path: Path, source: Dict[str, Tensor], prefix: str) -> None:
-    """Reject a checkpoint whose temporal kernels were not the ones these assets were fit to."""
+    """Reject a checkpoint whose temporal kernels were not the ones these assets were fit to.
+
+    The kernels may be stored as fit (float32) or cast to bfloat16, as in a bf16 VAE release.
+    """
     metadata_path = fitted_path.with_suffix(".json")
     if not metadata_path.is_file():
         raise FileNotFoundError(f"Fitted temporal weights have no checksum sidecar: {metadata_path}")
@@ -665,7 +671,8 @@ def _check_fitted_temporal(fitted_path: Path, source: Dict[str, Tensor], prefix:
         digest.update(key.removeprefix(prefix).encode())
         digest.update(source[key].detach().contiguous().view(torch.uint8).numpy().tobytes())
     metadata = json.loads(metadata_path.read_text())
-    if metadata["source_weights_sha256"] != digest.hexdigest():
+    accepted = {metadata["source_weights_sha256"], metadata.get("source_weights_bf16_sha256")}
+    if digest.hexdigest() not in accepted:
         raise ValueError(f"Fitted temporal weights do not match checkpoint: {fitted_path}")
 
 

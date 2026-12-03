@@ -11,8 +11,9 @@ YAML. Single GPU.
 from __future__ import annotations
 
 import time
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import torch
 from loguru import logger
@@ -36,12 +37,14 @@ from kandinsky_sr.core.components.model.compiled_kvae import build_compiled_kvae
 from kandinsky_sr.core.components.model.compiled_kvae_v2_magi import build_magi_compiled_kvae
 from kandinsky_sr.core.components.model.dit import get_dit
 from kandinsky_sr.core.components.model.dx_dit import DXDiTWrapper
-from kandinsky_sr.pipeline.config import VaeBackend
+from kandinsky_sr.gguf.native import load_gguf_dit
+from kandinsky_sr.pipeline.config import SPLIT_VAE_BACKENDS, VaeBackend
 from kandinsky_sr.pipeline.diffusers_bundle import (
     COMPONENT_WEIGHTS,
     is_component_dir,
     lu_bank_conf_from_component,
     training_config_from_transformer,
+    transformer_gguf,
 )
 from kandinsky_sr.pipeline.hub import (
     bundle_reference,
@@ -135,10 +138,12 @@ def build_vae_for_backend(vae_conf: Any, vae_name: str, vae_backend: VaeBackend)
         vae_conf: The training config's ``vae`` section (``name`` +
             ``checkpoint_path`` already resolved to a local prefix).
         vae_name: ``vae_conf.name`` (passed separately for logging/dispatch).
-        vae_backend: ``"torch"`` — per-block/leaf ``torch.compile``
-            (``compiled_kvae.py``); ``"magi"`` — MagiCompiler static graphs
-            per temporal segment (``compiled_kvae_v2_magi.py``); ``"split"`` —
-            tiled ``torch.compile`` KVAE (``split_vae``).
+        vae_backend: ``"split_eager"`` / ``"split"`` — the tiled KVAE
+            (``split_vae``), uncompiled or with ``torch.compile``;
+            ``"eager"`` / ``"torch"`` — the whole-tile KVAE
+            (``compiled_kvae.py``), uncompiled or with per-block/leaf
+            ``torch.compile``; ``"magi"`` — MagiCompiler static graphs per
+            temporal segment (``compiled_kvae_v2_magi.py``).
 
     Returns:
         The built VAE (eval/bfloat16 handled by the builders or the caller).
@@ -152,15 +157,15 @@ def build_vae_for_backend(vae_conf: Any, vae_name: str, vae_backend: VaeBackend)
 
     if vae_backend == "magi":
         return build_magi_compiled_kvae(vae_conf)
-    if vae_backend == "split":
+    if vae_backend in SPLIT_VAE_BACKENDS:
         from kandinsky_sr.core.components.split_vae import build_split_sr_vae  # noqa: PLC0415
 
-        logger.info("building split SR VAE from {}", vae_conf.checkpoint_path)
-        return build_split_sr_vae(vae_conf)
-    if vae_backend != "torch":
-        msg = f"Unknown vae_backend {vae_backend!r}; expected 'torch', 'magi', or 'split'."
+        logger.info("building split SR VAE ({}) from {}", vae_backend, vae_conf.checkpoint_path)
+        return build_split_sr_vae(vae_conf, compile_kernels=vae_backend == "split")
+    if vae_backend not in ("torch", "eager"):
+        msg = f"Unknown vae_backend {vae_backend!r}; expected one of {get_args(VaeBackend)}."
         raise ValueError(msg)
-    return build_compiled_kvae(vae_conf)
+    return build_compiled_kvae(vae_conf, compile_leaves=vae_backend == "torch")
 
 
 def _find_local_training_config(search_dir: Path) -> Path | None:
@@ -556,8 +561,8 @@ def load_training_config(checkpoint_path: str, vae_backend: VaeBackend) -> tuple
     return conf, vae_name
 
 
-def build_dit(conf: Any, device: str) -> torch.nn.Module:
-    """Instantiate the DiT architecture the training config describes (weights not loaded yet).
+def build_dit(conf: Any) -> torch.nn.Module:
+    """Instantiate the DiT architecture the training config describes on the CPU (weights not loaded yet).
 
     π-Flow DX checkpoints are self-describing via ``trainer.piflow``. With a
     multi-grid head the DiT must be built as ``DXDiTWrapper`` — its output head
@@ -572,8 +577,25 @@ def build_dit(conf: Any, device: str) -> torch.nn.Module:
             out_visual_dim=int(conf.dit.params.out_visual_dim),
             n_grid=piflow_n_grid,
         )
-        return dit.to(device).eval()
-    return get_dit(conf.dit.params).to(device).eval()
+        return dit.eval()
+    return get_dit(conf.dit.params).eval()
+
+
+def load_dit_weights(conf: Any, checkpoint_path: str, device: str) -> torch.nn.Module:
+    """Build the DiT on ``device`` with the weights of ``checkpoint_path``, loaded strictly.
+
+    A GGUF bundle's ``transformer`` component loads its quantized root file
+    (see :mod:`kandinsky_sr.gguf.native`); anything else goes through
+    :func:`resolve_dit_state_dict`.
+    """
+    gguf_weights = transformer_gguf(Path(checkpoint_path))
+    if gguf_weights is not None:
+        logger.info("Loading GGUF DiT weights {}", gguf_weights)
+        return load_gguf_dit(partial(build_dit, conf), Path(checkpoint_path), gguf_weights).to(device).eval()
+    dit = build_dit(conf).to(device)
+    state_dict = resolve_dit_state_dict(checkpoint_path, CheckpointConfig(), device)
+    dit.load_state_dict(state_dict, strict=True)
+    return dit
 
 
 def attach_piflow_sampler(dit: torch.nn.Module, conf: Any) -> None:
@@ -625,7 +647,7 @@ def load_dit(
         conf: The training config (``load_training_config``).
         checkpoint_path: Local Diffusers ``transformer`` component, DiT step
             dir or ``.safetensors`` / ``.pt`` file; a sharded ``model/`` dir is
-            merged online.
+            merged online. A GGUF bundle's component loads its quantized file.
         device: Target CUDA device.
         dit_overrides: Post-load attribute overrides applied via ``setattr``
             (e.g. ``{"visual_cond": True}``), on top of the ones a bundle stores.
@@ -633,12 +655,9 @@ def load_dit(
             keeps the checkpoint's value.
     """
     logger.info("Building DiT...")
-    dit = build_dit(conf, device)
     started = time.perf_counter()
-    state_dict = resolve_dit_state_dict(checkpoint_path, CheckpointConfig(), device)
-    dit.load_state_dict(state_dict, strict=True)
-    logger.info("DiT loaded ({} keys) in {:.1f}s", len(state_dict), time.perf_counter() - started)
-    del state_dict
+    dit = load_dit_weights(conf, checkpoint_path, device)
+    logger.info("DiT loaded in {:.1f}s", time.perf_counter() - started)
     _apply_instruct_type_override(dit, instruct_type_override)
     apply_dit_overrides(dit, merged_dit_overrides(conf, dit_overrides))
     attach_piflow_sampler(dit, conf)
@@ -761,7 +780,7 @@ def load_sr_components(  # noqa: PLR0913
         latent_upscaler_config: A bundle or its ``latent_upscaler`` component,
             an LU bank YAML (or its dir / repo id); ``"none"`` disables the
             LU, ``None`` takes the upscalers of the checkpoint's bundle.
-        vae_backend: VAE compilation backend, ``"torch"``, ``"magi"``, or ``"split"``.
+        vae_backend: How the KVAE runs (see :func:`build_vae_for_backend`).
         dit_overrides: Post-load DiT attribute overrides (see :func:`load_dit`).
         instruct_type_override: Post-load ``instruct_type`` override.
         lu_load_scales: Bank entries loaded eagerly; ``None`` = all.

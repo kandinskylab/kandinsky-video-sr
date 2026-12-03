@@ -26,15 +26,18 @@ from pathlib import Path
 from typing import NamedTuple
 
 from huggingface_hub import snapshot_download
+from huggingface_hub.errors import DryRunError
 from loguru import logger
 
 from kandinsky_sr.pipeline.diffusers_bundle import (
     COMPONENTS,
+    GGUF_SUFFIX,
     LATENT_UPSCALER,
     MODEL_INDEX,
     SCHEDULER,
     TRANSFORMER,
     VAE,
+    has_safetensors_weights,
     is_bundle_dir,
     is_component_dir,
     kvae_sidecar_from_component,
@@ -46,12 +49,16 @@ from kandinsky_sr.pipeline.kvae_sidecar import KvaeArchitecture, write_kvae_side
 HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-# Files of a bundle repo each component needs: the DiT also takes its sampler settings.
+# Files of a bundle repo each component needs: the DiT also takes its sampler
+# settings. A GGUF bundle keeps the DiT weights at the root, see ``ROOT_GGUF_PATTERNS``.
 COMPONENT_FILE_PATTERNS = {
     TRANSFORMER: (f"{TRANSFORMER}/*", f"{SCHEDULER}/*"),
     VAE: (f"{VAE}/*",),
     LATENT_UPSCALER: (f"{LATENT_UPSCALER}/*",),
 }
+# The Hub matches ``*`` across ``/``, so the GGUF files of subfolders are ignored explicitly.
+ROOT_GGUF_PATTERNS = (f"*{GGUF_SUFFIX}",)
+SUBFOLDER_PATTERNS = ("*/*",)
 
 
 class HubReference(NamedTuple):
@@ -87,23 +94,58 @@ def is_hub_reference(value: str) -> bool:
     return parse_hub_reference(value) is not None
 
 
-def download_hf_repo(repo_id: str, allow_patterns: tuple[str, ...] | None = None) -> Path:
-    """Snapshot-download a Hub repo, or only the files matching ``allow_patterns`` (cached)."""
+def download_hf_repo(
+    repo_id: str, allow_patterns: tuple[str, ...] | None = None, ignore_patterns: tuple[str, ...] = ()
+) -> Path:
+    """Snapshot-download a Hub repo, or only the files matching ``allow_patterns`` and not ``ignore_patterns``."""
     logger.info("Resolving Hugging Face repo '{}' ({}; cached)...", repo_id, allow_patterns or "whole snapshot")
     patterns = list(allow_patterns) if allow_patterns is not None else None
-    return Path(snapshot_download(repo_id=repo_id, allow_patterns=patterns))
+    ignored = list(ignore_patterns) or None
+    return Path(snapshot_download(repo_id=repo_id, allow_patterns=patterns, ignore_patterns=ignored))
 
 
 def download_bundle_component(repo_id: str, component: str) -> Path | None:
     """Fetch one component of a bundle repo; ``None`` when the repo is not a Diffusers bundle.
 
     Only ``model_index.json`` is fetched to tell a bundle from a native repo,
-    so a native repo costs one extra metadata request and nothing else.
+    so a native repo costs one extra metadata request and nothing else. The
+    root GGUF weights are fetched only for a transformer without its own
+    safetensors, so a bf16 bundle that also hosts a GGUF never downloads it.
     """
     if not is_bundle_dir(download_hf_repo(repo_id, (MODEL_INDEX,))):
         return None
     root = download_hf_repo(repo_id, (MODEL_INDEX, *COMPONENT_FILE_PATTERNS[component]))
+    if component == TRANSFORMER and not has_safetensors_weights(root / TRANSFORMER):
+        download_root_gguf(repo_id)
     return root / component
+
+
+def download_root_gguf(repo_id: str) -> None:
+    """Fetch the one GGUF file at the root of a GGUF bundle repo.
+
+    The matching files are listed before anything is downloaded, so a repo with
+    several GGUF variants is refused without fetching any of them. Offline the
+    listing is impossible, and the cached root GGUF files are used instead.
+
+    Raises:
+        ValueError: If the repo root holds more than one GGUF file.
+    """
+    try:
+        planned = snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=list(ROOT_GGUF_PATTERNS),
+            ignore_patterns=list(SUBFOLDER_PATTERNS),
+            dry_run=True,
+        )
+    except DryRunError:
+        download_hf_repo(repo_id, ROOT_GGUF_PATTERNS, SUBFOLDER_PATTERNS)
+        return
+    names = sorted(info.filename for info in planned)
+    if len(names) > 1:
+        msg = f"{repo_id} holds several GGUF files at its root ({names}); keep one per bundle"
+        raise ValueError(msg)
+    if names:
+        download_hf_repo(repo_id, tuple(names))
 
 
 def resolve_component_dir(value: str, component: str) -> Path | None:

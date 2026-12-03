@@ -99,8 +99,8 @@ def test_defaults() -> None:
     assert sr.device == "cuda:0"
     assert sr.resolution_scale == DEFAULT_RESOLUTION_SCALE
     assert sr.enabled is False
-    assert sr.vae_backend == "split"
-    assert sr.nabla == "cutedsl"
+    assert sr.vae_backend == "split_eager"
+    assert sr.nabla == "flex"
 
 
 @pytest.mark.parametrize("scale", [2, 2.25, 4])

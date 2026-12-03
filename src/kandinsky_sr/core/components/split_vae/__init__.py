@@ -1,6 +1,7 @@
-"""Tiled KVAE used by ``vae_backend: split``.
+"""Tiled KVAE used by ``vae_backend: split`` and ``split_eager``.
 
-Encode and decode run through a spatially tiled, ``torch.compile``d KVAE.
+Encode and decode run through a spatially tiled KVAE, with ``torch.compile``
+(``split``) or eagerly (``split_eager``).
 Fitted temporal kernels live in ``assets/``.
 """
 

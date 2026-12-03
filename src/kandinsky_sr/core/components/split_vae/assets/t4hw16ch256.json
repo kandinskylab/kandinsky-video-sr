@@ -2,6 +2,7 @@
   "checkpoint": "/workspace-SR008.fs2/dmikhaylov/src/projects_data/kandinsky_inference/k65_home/weights/kvae/kvae.safetensors",
   "source_layer": "encoder.down.1.downsample.temporal_conv",
   "source_weights_sha256": "f5a71849d7e0f4a3baf66f806f4b0cd5b48f284ca128fc4de51f7ae6b7790024",
+  "source_weights_bf16_sha256": "e624f94365140c672a343c1a94fb1692baa456ba7b719b4561fe86b158c62aa6",
   "output": "t4hw16ch256.pt",
   "channels": 256,
   "seed": 42,

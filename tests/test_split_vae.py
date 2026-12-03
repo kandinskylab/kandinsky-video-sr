@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +11,7 @@ import pytest
 import torch
 from torch import nn
 
+from kandinsky_sr.core.components.split_vae import compile_switch
 from kandinsky_sr.core.components.split_vae.adapter import SplitSRVAE
 from kandinsky_sr.core.components.split_vae.split_kvae import (
     _check_fitted_temporal,
@@ -124,8 +127,78 @@ def test_fitted_temporal_checksum_is_required(tmp_path: Path) -> None:
     prefix = "encoder.down.1.downsample.temporal_conv."
     with pytest.raises(FileNotFoundError):
         _check_fitted_temporal(fitted, source, prefix)
-    (tmp_path / "t4hw16ch256.json").write_text(
-        '{"source_weights_sha256": "' + ("0" * 64) + '"}\n'
-    )
+    (tmp_path / "t4hw16ch256.json").write_text('{"source_weights_sha256": "' + ("0" * 64) + '"}\n')
     with pytest.raises(ValueError, match="do not match"):
         _check_fitted_temporal(fitted, source, prefix)
+
+
+def kernel_digest(kernels: dict[str, torch.Tensor], prefix: str) -> str:
+    """sha256 over the kernels' names and raw bytes, the way the fitted-asset sidecars record it."""
+    digest = hashlib.sha256()
+    for key in sorted(kernels):
+        digest.update(key.removeprefix(prefix).encode())
+        digest.update(kernels[key].contiguous().view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("stored_dtype", [torch.float32, torch.bfloat16])
+def test_fitted_temporal_check_accepts_the_kernels_as_fit_or_cast_to_bf16(
+    tmp_path: Path, stored_dtype: torch.dtype
+) -> None:
+    """A bf16 VAE release stores the fp32 kernels the assets were fit to, rounded to bf16."""
+    prefix = "encoder.down.1.downsample.temporal_conv."
+    fit = {f"{prefix}0.conv.weight": torch.linspace(-1, 1, 7), f"{prefix}0.conv.bias": torch.tensor([0.1, 0.3])}
+    fitted = tmp_path / "t4hw16ch256.pt"
+    fitted.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "source_weights_sha256": kernel_digest(fit, prefix),
+                "source_weights_bf16_sha256": kernel_digest(
+                    {key: value.to(torch.bfloat16) for key, value in fit.items()}, prefix
+                ),
+            }
+        )
+    )
+
+    _check_fitted_temporal(fitted, {key: value.to(stored_dtype) for key, value in fit.items()}, prefix)
+    with pytest.raises(ValueError, match="do not match"):
+        _check_fitted_temporal(fitted, {key: value.to(torch.float16) for key, value in fit.items()}, prefix)
+
+
+def test_split_compile_mode_picks_the_kernel_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mode is read on each call, so it applies to kernels decorated at import, and is restored on exit."""
+    monkeypatch.setattr(
+        compile_switch.torch, "compile", lambda function, **kwargs: lambda *args: ("compiled", function(*args))
+    )
+    kernel = compile_switch.split_compile(lambda value: value + 1)
+    expected = 2
+
+    assert kernel(1) == ("compiled", expected)
+    with compile_switch.split_compile_mode(False):
+        assert kernel(1) == expected
+    assert kernel(1) == ("compiled", expected)
+
+
+def test_each_split_sr_vae_keeps_its_own_compile_choice() -> None:
+    """Building a second VAE with another choice must not switch the first one."""
+    seen: list[tuple[str, bool]] = []
+
+    class _Recording(_Inner):
+        def encode(self, x: torch.Tensor, exact: bool = True) -> torch.Tensor:
+            seen.append(("encode", compile_switch.SplitCompileState.enabled))
+            return super().encode(x, exact)
+
+        def decode(self, z: torch.Tensor, seg_len: int = 16) -> torch.Tensor:
+            seen.append(("decode", compile_switch.SplitCompileState.enabled))
+            return super().decode(z, seg_len)
+
+    compiled = SplitSRVAE(_Recording(), compile_kernels=True)
+    eager = SplitSRVAE(_Recording(), compile_kernels=False)
+    for vae in (compiled, eager, compiled):
+        vae.encode(torch.zeros(1, 4))
+        vae.decode(torch.zeros(1, 2))
+
+    compiled_calls = [("encode", True), ("decode", True)]
+    eager_calls = [("encode", False), ("decode", False)]
+    assert seen == compiled_calls + eager_calls + compiled_calls
+    assert compile_switch.SplitCompileState.enabled is True

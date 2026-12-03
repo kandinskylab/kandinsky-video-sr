@@ -64,8 +64,8 @@ def _patch_loaders(monkeypatch: pytest.MonkeyPatch, *, latent_upscaler: object |
     # The factory binds both names at import time, so patch them where they are used.
     monkeypatch.setattr(factory, "load_sr_components", fake_load_components)
     monkeypatch.setattr(factory, "Kandinsky6SRPipeline", fake_pipeline)
-    # The default nabla is cutedsl. Hide flash-attn-4 so a load does not
-    # replace MultiheadSelfAttention on this machine.
+    # Configs that pick nabla: cutedsl must not replace MultiheadSelfAttention
+    # on this machine, so hide flash-attn-4.
     monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.fa4_installed", lambda: False)
     monkeypatch.setattr(warmup_module, "compile_vae_decode", fake_compile)
     monkeypatch.setattr(
@@ -169,17 +169,18 @@ def test_resident_load_keeps_requested_device(monkeypatch):
     assert seen["components_kwargs"]["device"] == "cuda:2"
 
 
-def test_split_backend_forces_a_single_spatial_split(monkeypatch):
+@pytest.mark.parametrize("vae_backend", ["split", "split_eager"])
+def test_split_backend_forces_a_single_spatial_split(monkeypatch, vae_backend):
     seen = _patch_loaders(monkeypatch, latent_upscaler=None)
     config = SRConfig(
         enabled=True,
         checkpoint_path="/bundle",
-        vae_backend="split",
+        vae_backend=vae_backend,
         decode_spatial_splits=4,
         decode_segment_frames=16,
     )
     factory.load_sr_pipeline(config, "cpu")
-    assert seen["components_kwargs"]["vae_backend"] == "split"
+    assert seen["components_kwargs"]["vae_backend"] == vae_backend
     assert seen["pipeline_kwargs"]["decode_spatial_splits"] == 1
     assert seen["components"].vae.decode_spatial_splits == 1
     assert seen["components"].vae.decode_segment_frames == 0
@@ -214,9 +215,9 @@ def test_cutedsl_without_fa4_keeps_the_block64_nabla(monkeypatch):
         "kandinsky_sr.core.components.model.nabla_cutedsl.install_nabla_cutedsl",
         lambda: calls.append("install"),
     )
-    factory.load_sr_pipeline(SRConfig(enabled=True, checkpoint_path="/bundle"), "cpu")
+    factory.load_sr_pipeline(SRConfig(enabled=True, checkpoint_path="/bundle", nabla="cutedsl"), "cpu")
     assert calls == []
-    assert seen["components_kwargs"]["vae_backend"] == "split"
+    assert seen["components_kwargs"]["vae_backend"] == "split_eager"
 
 
 def test_block_offload_rejects_magi_before_loading(monkeypatch):

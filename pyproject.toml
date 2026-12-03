@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kandinsky-6-sr"
-version = "2.0.0"
+version = "2.0.1"
 description = "Kandinsky 6 video super-resolution: tiled latent-upscaler + DiT inference"
 readme = "README.md"
 license = "MIT"
@@ -17,6 +17,8 @@ dependencies = [
     "cyclopts>=4.22.0",
     "diffusers>=0.42.0",
     "einops>=0.8.2",
+    # GGUF Q8_0 transformer: export and loading (kandinsky_sr.gguf), in Diffusers and kandy-sr.
+    "gguf>=0.19.0,<1",
     "huggingface-hub>=1.0.0",
     "loguru>=0.7.3",
     "numpy>=2.0.0",
@@ -63,8 +65,8 @@ magi = [
 ]
 
 [project.urls]
-Repository = "https://github.com/kandinskylab/kandinsky-6-sr"
-Issues = "https://github.com/kandinskylab/kandinsky-6-sr/issues"
+Repository = "https://github.com/kandinskylab/kandinsky-video-sr"
+Issues = "https://github.com/kandinskylab/kandinsky-video-sr/issues"
 
 [project.scripts]
 kandy-sr = "kandinsky_sr.cli:main"

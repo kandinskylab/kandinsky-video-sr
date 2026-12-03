@@ -8,6 +8,9 @@ The released models are Diffusers bundles::
     vae/              config.json + diffusion_pytorch_model.safetensors   (the KVAE)
     latent_upscaler/  config.json + diffusion_pytorch_model.safetensors   (x2 and x4, one file)
 
+A GGUF bundle keeps ``transformer/config.json`` without the transformer weights
+and stores them quantized in one ``*.gguf`` file at the bundle root.
+
 The weights are the native tensors under other file names; what differs is
 where the configuration lives. This module rebuilds the three things the
 native loaders consume — the training config that used to sit next to the DiT,
@@ -28,7 +31,9 @@ from kandinsky_sr.pipeline.kvae_sidecar import KvaeArchitecture, write_kvae_side
 MODEL_INDEX = "model_index.json"
 COMPONENT_CONFIG = "config.json"
 COMPONENT_WEIGHTS = "diffusion_pytorch_model.safetensors"
+COMPONENT_WEIGHTS_INDEX = f"{COMPONENT_WEIGHTS}.index.json"
 SCHEDULER_CONFIG = "scheduler_config.json"
+GGUF_SUFFIX = ".gguf"
 
 TRANSFORMER = "transformer"
 VAE = "vae"
@@ -85,9 +90,36 @@ def is_bundle_dir(path: Path) -> bool:
     return (path / MODEL_INDEX).is_file()
 
 
+def has_safetensors_weights(component_dir: Path) -> bool:
+    """Whether a component folder holds its own safetensors weights, in one file or in shards."""
+    return (component_dir / COMPONENT_WEIGHTS).is_file() or (component_dir / COMPONENT_WEIGHTS_INDEX).is_file()
+
+
+def bundle_ggufs(path: Path) -> list[Path]:
+    """The root GGUF files of the bundle whose ``transformer`` component is ``path``; empty otherwise."""
+    if path.name != TRANSFORMER or has_safetensors_weights(path) or not is_bundle_dir(path.parent):
+        return []
+    return sorted(path.parent.glob(f"*{GGUF_SUFFIX}"))
+
+
+def transformer_gguf(path: Path) -> Path | None:
+    """The GGUF weights of a GGUF bundle's ``transformer`` component; ``None`` for any other path.
+
+    Raises:
+        ValueError: If the bundle root holds more than one GGUF file.
+    """
+    files = bundle_ggufs(path)
+    if len(files) > 1:
+        msg = f"{path.parent} holds several GGUF files ({[file.name for file in files]}); keep one per bundle"
+        raise ValueError(msg)
+    return files[0] if files else None
+
+
 def is_component_dir(path: Path) -> bool:
-    """Whether ``path`` is one model component of a bundle (config + weights)."""
-    return (path / COMPONENT_CONFIG).is_file() and (path / COMPONENT_WEIGHTS).is_file()
+    """Whether ``path`` is one model component of a bundle (config + weights, or a GGUF bundle's transformer)."""
+    if not (path / COMPONENT_CONFIG).is_file():
+        return False
+    return (path / COMPONENT_WEIGHTS).is_file() or bool(bundle_ggufs(path))
 
 
 def read_component_config(component_dir: Path) -> dict[str, Any]:

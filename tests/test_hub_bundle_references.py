@@ -11,17 +11,22 @@ replaced by a recorder serving that bundle (or a native-style directory), so
 nothing is downloaded and the requested file patterns can be asserted.
 
 Corner cases: a native repo (no ``model_index.json``) keeps the old full
-snapshot; a component named on a non-bundle repo; a component of the wrong
-kind; a local sidecar prefix that merely looks like ``namespace/name/vae``;
-``"none"`` for the upscaler is never replaced by the bundle's.
+snapshot; only a GGUF bundle (a transformer without safetensors, single or
+sharded) fetches the root GGUF, never one from a subfolder; several root GGUF
+files are refused before any downloads; offline the cached root GGUF is used;
+a component named on a non-bundle repo; a component of the wrong kind; a local
+sidecar prefix that merely looks like ``namespace/name/vae``; ``"none"`` for
+the upscaler is never replaced by the bundle's.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from huggingface_hub.errors import DryRunError
 
 from kandinsky_sr.pipeline import hub
 from kandinsky_sr.pipeline.components import resolve_model_references
@@ -37,6 +42,7 @@ from kandinsky_sr.pipeline.hub import (
 from .conftest import BundleFactory
 
 BUNDLE_REPO = "kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s-Diffusers"
+GGUF_REPO = "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF"
 NATIVE_REPO = "kandinskylab/Kandinsky-6.0-VSR-distilled2steps-5s"
 
 
@@ -46,10 +52,29 @@ class FakeHub:
     def __init__(self, repos: dict[str, Path]) -> None:
         self.repos = repos
         self.requests: list[tuple[str, tuple[str, ...] | None]] = []
+        self.ignored: list[tuple[str, ...]] = []
 
-    def __call__(self, repo_id: str, allow_patterns: list[str] | None = None, **_kwargs: Any) -> str:
+        self.offline = False
+
+    def __call__(
+        self,
+        repo_id: str,
+        allow_patterns: list[str] | None = None,
+        ignore_patterns: list[str] | None = None,
+        dry_run: bool = False,
+        **kwargs: Any,
+    ) -> str | list[SimpleNamespace]:
+        if dry_run:
+            return self.plan(repo_id)
         self.requests.append((repo_id, tuple(allow_patterns) if allow_patterns is not None else None))
+        self.ignored.append(tuple(ignore_patterns or ()))
         return str(self.repos[repo_id])
+
+    def plan(self, repo_id: str) -> list[SimpleNamespace]:
+        """What a dry run of the root GGUF files would download; offline it cannot list anything."""
+        if self.offline:
+            raise DryRunError("offline")
+        return [SimpleNamespace(filename=path.name) for path in sorted(self.repos[repo_id].glob("*.gguf"))]
 
 
 @pytest.fixture
@@ -58,7 +83,10 @@ def fake_hub(make_bundle: BundleFactory, tmp_path: Path, monkeypatch: pytest.Mon
     native.mkdir()
     (native / "model.safetensors").write_bytes(b"x")
     (native / "config.yaml").write_text("dit: {}\n")
-    fake = FakeHub({BUNDLE_REPO: make_bundle(), NATIVE_REPO: native})
+    gguf = make_bundle(name="gguf")
+    (gguf / "transformer" / "diffusion_pytorch_model.safetensors").unlink()
+    (gguf / "model-Q8_0.gguf").write_bytes(b"GGUF")
+    fake = FakeHub({BUNDLE_REPO: make_bundle(), NATIVE_REPO: native, GGUF_REPO: gguf})
     monkeypatch.setattr(hub, "snapshot_download", fake)
     monkeypatch.chdir(tmp_path)  # repo ids must not collide with paths under the working directory
     return fake
@@ -136,6 +164,40 @@ def test_bundle_repo_downloads_only_what_the_dit_needs(fake_hub: FakeHub) -> Non
         (BUNDLE_REPO, ("model_index.json",)),
         (BUNDLE_REPO, ("model_index.json", "transformer/*", "scheduler/*")),
     ]
+
+
+def test_gguf_bundle_repo_also_fetches_the_root_gguf(fake_hub: FakeHub) -> None:
+    resolved = resolve_checkpoint_reference(GGUF_REPO)
+
+    assert resolved == str(fake_hub.repos[GGUF_REPO] / "transformer")
+    assert fake_hub.requests[-1] == (GGUF_REPO, ("model-Q8_0.gguf",))
+
+
+def test_gguf_bundle_repo_with_several_root_ggufs_downloads_none(fake_hub: FakeHub) -> None:
+    (fake_hub.repos[GGUF_REPO] / "model-Q4_K.gguf").write_bytes(b"GGUF")
+
+    with pytest.raises(ValueError, match="several GGUF files"):
+        resolve_checkpoint_reference(GGUF_REPO)
+    assert all(not request[1][0].endswith(".gguf") for request in fake_hub.requests if request[1])
+
+
+def test_offline_gguf_bundle_takes_the_cached_root_ggufs(fake_hub: FakeHub) -> None:
+    fake_hub.offline = True
+
+    resolve_checkpoint_reference(GGUF_REPO)
+
+    assert fake_hub.requests[-1] == (GGUF_REPO, ("*.gguf",))
+    assert fake_hub.ignored[-1] == ("*/*",)
+
+
+def test_sharded_bundle_repo_never_fetches_a_root_gguf(fake_hub: FakeHub) -> None:
+    transformer = fake_hub.repos[BUNDLE_REPO] / "transformer"
+    (transformer / "diffusion_pytorch_model.safetensors").unlink()
+    (transformer / "diffusion_pytorch_model.safetensors.index.json").write_text("{}")
+
+    hub.download_bundle_component(BUNDLE_REPO, "transformer")
+
+    assert all(not request[1][0].endswith(".gguf") for request in fake_hub.requests if request[1])
 
 
 @pytest.mark.parametrize("reference", [BUNDLE_REPO, f"{BUNDLE_REPO}/vae"])

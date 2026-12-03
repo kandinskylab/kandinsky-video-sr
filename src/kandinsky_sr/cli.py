@@ -36,6 +36,7 @@ from kandinsky_sr.core.algo.latent_upscaler import (
 from kandinsky_sr.core.algo.mux import mux_video_audio
 from kandinsky_sr.pipeline.components import scale_factor_for
 from kandinsky_sr.pipeline.config import (
+    EAGER_VAE_BACKENDS,
     NablaBackend,
     ResolutionScale,
     SRConfig,
@@ -112,8 +113,9 @@ class CommonOptions:
             name="--vae-backend",
             show_default=True,
             help=(
-                "VAE compilation backend: 'torch' = per-block/leaf torch.compile; "
-                "'magi' = MagiCompiler static graphs; 'split' = tiled torch.compile KVAE."
+                "How the KVAE runs: 'split_eager' = tiled, uncompiled (default); 'split' = tiled + "
+                "torch.compile; 'eager' = whole tile, uncompiled; 'torch' = whole tile, per-block "
+                "torch.compile; 'magi' = MagiCompiler static graphs."
             ),
         ),
     ] = None
@@ -123,10 +125,9 @@ class CommonOptions:
             name="--nabla",
             show_default=True,
             help=(
-                "NABLA self-attention. Default 'cutedsl': mean-pool 8×16, top-cdf, "
-                "FlexAttention CuteDSL at block 128 (needs flash-attn-4). "
-                "Without flash-attn-4 the run stays on 'flex', the block-64 NABLA, "
-                "and dense flash paths use flash-attn 2."
+                "NABLA self-attention. Default 'flex': the block-64 NABLA. 'cutedsl': mean-pool 8×16, "
+                "top-cdf, FlexAttention CuteDSL at block 128 (needs flash-attn-4; without it the run "
+                "stays on 'flex')."
             ),
         ),
     ] = None
@@ -233,7 +234,8 @@ class CommonOptions:
             show_default=True,
             help=(
                 "Compile the KVAE decode for every trained base resolution at load instead of only the one "
-                "this clip tiles into (needs GPU memory for all compiled graphs; magi pins decoder weights per graph)."
+                "this clip tiles into (needs GPU memory for all compiled graphs; magi pins decoder weights per graph). "
+                "Only for the compiled backends: split, torch and magi."
             ),
         ),
     ] = False
@@ -348,6 +350,27 @@ def _warm_target_shape(sr: SRConfig, sr_pipe: Any, tiling_scale: int, video: tor
     warmup_target_pass(sr_pipe, run_config, source_hw, video.shape[0], run_lu, lq_video=video)
 
 
+def precompile_vae_decode(sr: SRConfig, sr_pipe: Any, video: torch.Tensor, *, precompile_all_bases: bool) -> None:
+    """Compile the KVAE decode for the base this clip tiles into, or every base; eager backends skip it.
+
+    Args:
+        sr: The resolved SR config.
+        sr_pipe: The loaded pipeline.
+        video: The clip; its last two dims are height and width.
+        precompile_all_bases: Compile every trained base resolution instead of only the clip's.
+    """
+    if sr.vae_backend in EAGER_VAE_BACKENDS:
+        if precompile_all_bases:
+            logger.warning(
+                "--precompile-all-bases does nothing with vae_backend={!r}: its KVAE is not compiled; "
+                "use --vae-backend split to compile it",
+                sr.vae_backend,
+            )
+        return
+    bases = None if precompile_all_bases else [clip_base_resolution(sr_pipe, (video.shape[2], video.shape[3]))]
+    compile_vae_decode(sr_pipe, sr.device, bases=bases)
+
+
 def _run_sr(  # noqa: PLR0913 - CLI knobs stay explicit
     sr: SRConfig,
     resolution_scale: ResolutionScale,
@@ -361,10 +384,10 @@ def _run_sr(  # noqa: PLR0913 - CLI knobs stay explicit
     log_sampling_mode(sr_pipe, sr.num_steps)
     # One-time compile work happens here, outside the pipeline: flex/nabla
     # attention kernels and the KVAE decode for the base resolution this clip
-    # tiles into (or every trained base with --precompile-all-bases).
+    # tiles into (or every trained base with --precompile-all-bases). An eager
+    # KVAE backend has nothing to precompile.
     warmup(sr_pipe.dit, scale_factor_for(sr_pipe), sr.device)
-    bases = None if precompile_all_bases else [clip_base_resolution(sr_pipe, (video.shape[2], video.shape[3]))]
-    compile_vae_decode(sr_pipe, sr.device, bases=bases)
+    precompile_vae_decode(sr, sr_pipe, video, precompile_all_bases=precompile_all_bases)
 
     tiling_scale, pre_upscale = resolve_scale_request(resolution_scale)
     if pre_upscale != 1.0:

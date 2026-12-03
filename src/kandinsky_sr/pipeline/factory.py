@@ -11,7 +11,7 @@ from loguru import logger
 from kandinsky_sr import constants as sr_constants
 from kandinsky_sr.core.utils.offload import NoOpOffload, OffloadHandle
 from kandinsky_sr.pipeline.components import load_sr_components, resolve_cuda_device
-from kandinsky_sr.pipeline.config import SRConfig, load_sr_config_yaml
+from kandinsky_sr.pipeline.config import SPLIT_VAE_BACKENDS, SRConfig, load_sr_config_yaml
 from kandinsky_sr.pipeline.sr_pipeline import Kandinsky6SRPipeline
 
 
@@ -85,7 +85,7 @@ def load_sr_pipeline(  # noqa: PLR0913
     )
 
     decode_spatial_splits = sr_cfg.decode_spatial_splits
-    if sr_cfg.vae_backend == "split":
+    if sr_cfg.vae_backend in SPLIT_VAE_BACKENDS:
         # The tiled KVAE splits the decoder on its own 2×4 grid. The packaged
         # spatial/temporal tiling would crop that grid a second time.
         if decode_spatial_splits != 1:
