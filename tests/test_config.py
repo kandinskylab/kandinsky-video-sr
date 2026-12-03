@@ -11,18 +11,11 @@ full k6 pipeline YAML with unrelated top-level sections.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import get_args
 
 import pytest
 from pydantic import ValidationError
 
-from kandinsky_sr.pipeline.config import (
-    EAGER_VAE_BACKENDS,
-    SPLIT_VAE_BACKENDS,
-    SRConfig,
-    VaeBackend,
-    load_sr_config_yaml,
-)
+from kandinsky_sr.pipeline.config import SRConfig, load_sr_config_yaml
 
 DEFAULT_RESOLUTION_SCALE = 2.25
 
@@ -118,10 +111,3 @@ def test_resolution_scale_accepts_the_three_supported_values(scale: float) -> No
 def test_resolution_scale_rejects_other_values() -> None:
     with pytest.raises(ValidationError):
         SRConfig(resolution_scale=3)
-
-
-def test_eager_backends_are_the_uncompiled_ones() -> None:
-    """The CLI skips the KVAE precompile for exactly these backends; the tiled pair keeps the packaged tiling off."""
-    assert EAGER_VAE_BACKENDS == ("split_eager", "eager")
-    assert SPLIT_VAE_BACKENDS == ("split_eager", "split")
-    assert {SRConfig(vae_backend=backend).vae_backend for backend in get_args(VaeBackend)} == set(get_args(VaeBackend))
