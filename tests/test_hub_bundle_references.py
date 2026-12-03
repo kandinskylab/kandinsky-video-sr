@@ -159,6 +159,16 @@ def test_gguf_bundle_repo_also_fetches_the_root_gguf(fake_hub: FakeHub) -> None:
     assert fake_hub.ignored[-1] == ("*/*",)
 
 
+def test_sharded_bundle_repo_never_fetches_a_root_gguf(fake_hub: FakeHub) -> None:
+    transformer = fake_hub.repos[BUNDLE_REPO] / "transformer"
+    (transformer / "diffusion_pytorch_model.safetensors").unlink()
+    (transformer / "diffusion_pytorch_model.safetensors.index.json").write_text("{}")
+
+    hub.download_bundle_component(BUNDLE_REPO, "transformer")
+
+    assert all(request[1] != ("*.gguf",) for request in fake_hub.requests)
+
+
 @pytest.mark.parametrize("reference", [BUNDLE_REPO, f"{BUNDLE_REPO}/vae"])
 def test_vae_is_taken_from_a_bundle_repo(fake_hub: FakeHub, reference: str) -> None:
     resolved = resolve_kvae_reference(reference)

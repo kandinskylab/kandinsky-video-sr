@@ -31,6 +31,7 @@ from kandinsky_sr.pipeline.kvae_sidecar import KvaeArchitecture, write_kvae_side
 MODEL_INDEX = "model_index.json"
 COMPONENT_CONFIG = "config.json"
 COMPONENT_WEIGHTS = "diffusion_pytorch_model.safetensors"
+COMPONENT_WEIGHTS_INDEX = f"{COMPONENT_WEIGHTS}.index.json"
 SCHEDULER_CONFIG = "scheduler_config.json"
 GGUF_SUFFIX = ".gguf"
 
@@ -89,9 +90,14 @@ def is_bundle_dir(path: Path) -> bool:
     return (path / MODEL_INDEX).is_file()
 
 
+def has_safetensors_weights(component_dir: Path) -> bool:
+    """Whether a component folder holds its own safetensors weights, in one file or in shards."""
+    return (component_dir / COMPONENT_WEIGHTS).is_file() or (component_dir / COMPONENT_WEIGHTS_INDEX).is_file()
+
+
 def bundle_ggufs(path: Path) -> list[Path]:
     """The root GGUF files of the bundle whose ``transformer`` component is ``path``; empty otherwise."""
-    if path.name != TRANSFORMER or (path / COMPONENT_WEIGHTS).is_file() or not is_bundle_dir(path.parent):
+    if path.name != TRANSFORMER or has_safetensors_weights(path) or not is_bundle_dir(path.parent):
         return []
     return sorted(path.parent.glob(f"*{GGUF_SUFFIX}"))
 

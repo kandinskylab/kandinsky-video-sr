@@ -125,6 +125,12 @@ def test_several_gguf_files_are_refused_only_at_load(gguf_bundle: Path) -> None:
         transformer_gguf(gguf_bundle / "transformer")
 
 
+def test_a_sharded_safetensors_transformer_wins_over_a_root_gguf(gguf_bundle: Path) -> None:
+    (gguf_bundle / "transformer" / "diffusion_pytorch_model.safetensors.index.json").write_text("{}")
+
+    assert transformer_gguf(gguf_bundle / "transformer") is None
+
+
 def test_a_gguf_of_another_config_is_refused(gguf_bundle: Path) -> None:
     config = gguf_bundle / "transformer" / "config.json"
     config.write_text(json.dumps({**NATIVE_PARAMS, "visual_cond": False}))

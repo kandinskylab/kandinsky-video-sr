@@ -29,7 +29,6 @@ from huggingface_hub import snapshot_download
 from loguru import logger
 
 from kandinsky_sr.pipeline.diffusers_bundle import (
-    COMPONENT_WEIGHTS,
     COMPONENTS,
     GGUF_SUFFIX,
     LATENT_UPSCALER,
@@ -37,6 +36,7 @@ from kandinsky_sr.pipeline.diffusers_bundle import (
     SCHEDULER,
     TRANSFORMER,
     VAE,
+    has_safetensors_weights,
     is_bundle_dir,
     is_component_dir,
     kvae_sidecar_from_component,
@@ -114,7 +114,7 @@ def download_bundle_component(repo_id: str, component: str) -> Path | None:
     if not is_bundle_dir(download_hf_repo(repo_id, (MODEL_INDEX,))):
         return None
     root = download_hf_repo(repo_id, (MODEL_INDEX, *COMPONENT_FILE_PATTERNS[component]))
-    if component == TRANSFORMER and not (root / TRANSFORMER / COMPONENT_WEIGHTS).is_file():
+    if component == TRANSFORMER and not has_safetensors_weights(root / TRANSFORMER):
         download_hf_repo(repo_id, ROOT_GGUF_PATTERNS, SUBFOLDER_PATTERNS)
     return root / component
 
