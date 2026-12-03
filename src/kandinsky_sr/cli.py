@@ -125,9 +125,9 @@ class CommonOptions:
             name="--nabla",
             show_default=True,
             help=(
-                "NABLA self-attention. Default 'flex': the block-64 NABLA. 'cutedsl': mean-pool 8×16, "
-                "top-cdf, FlexAttention CuteDSL at block 128 (needs flash-attn-4; without it the run "
-                "stays on 'flex')."
+                "NABLA self-attention. Default 'cutedsl': mean-pool 8×16, top-cdf, FlexAttention CuteDSL "
+                "at block 128 (needs flash-attn-4 and an SM90 GPU; otherwise the run stays on 'flex'). "
+                "'flex': the block-64 NABLA."
             ),
         ),
     ] = None

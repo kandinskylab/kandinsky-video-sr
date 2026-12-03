@@ -65,7 +65,7 @@ def load_sr_pipeline(  # noqa: PLR0913
             resolve_nabla_backend,
         )
 
-        if resolve_nabla_backend(sr_cfg.nabla) == "cutedsl":
+        if resolve_nabla_backend(sr_cfg.nabla, torch.device(device)) == "cutedsl":
             install_nabla_cutedsl()
     # Registering after a CUDA load is too late: the combined weights alone
     # exceed 16 GB. Cold LU bank entries must inherit CPU storage as well.

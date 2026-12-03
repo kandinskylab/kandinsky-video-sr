@@ -12,13 +12,14 @@ this path. The factory does that when ``sr.nabla`` is ``cutedsl``.
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 from typing import Any
 
 import torch
 from loguru import logger
 from torch import Tensor
-from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from torch.nn.attention.flex_attention import BlockMask
 
 POOL_BLOCK = 64
 ATTN_BLOCK = 128
@@ -210,22 +211,43 @@ def nabla_topcdf(  # noqa: PLR0913 — document lengths ride with the mask knobs
     return mask
 
 
+def keep_every_token(batch: Tensor, head: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
+    """Token mask that keeps everything, written so torch does not see it as the default noop.
+
+    FlexAttention ``BACKEND=FLASH`` (torch 2.11) passes the block lists to the kernel only when the
+    mask graph is not the default ``full`` op. With :func:`noop_mask` it silently runs dense attention.
+    Every kept block is full, so the kernel never evaluates this function.
+    """
+    return q_idx >= 0
+
+
 def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMask:
-    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask."""
+    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask.
+
+    Every kept block goes into the full-block lists and none into the partial ones. FLASH
+    needs full blocks to apply block sparsity, and the compiled kernels (FLASH and Triton)
+    then never evaluate the token mask. That mask keeps every token, so uncompiled
+    ``flex_attention`` and its math fallback read the mask as dense: run this block mask
+    only through the compiled ``flex`` of the SR DiT. The query-side lists only serve the
+    backward pass, so they are not built.
+    """
     counts = mask.sum(dim=-1).to(torch.int32)
     columns = mask.shape[-1]
     index = torch.arange(columns, device=mask.device).view(1, 1, 1, columns).expand_as(mask)
     filled = index.masked_fill(~mask, columns)
     indices = filled.gather(-1, filled.argsort(-1)).to(torch.int32)
-    return BlockMask.from_kv_blocks(counts, indices, BLOCK_SIZE=block_size, mask_mod=None)
+    return BlockMask.from_kv_blocks(
+        torch.zeros_like(counts),
+        indices,
+        counts,
+        indices,
+        BLOCK_SIZE=block_size,
+        mask_mod=keep_every_token,
+        compute_q_blocks=False,
+    )
 
 
-_CUTEDSL_KERNEL = {"BACKEND": "FLASH", "BLOCK_M": ATTN_BLOCK, "BLOCK_N": ATTN_BLOCK}
-
-
-def flex_cutedsl(query: Tensor, key: Tensor, value: Tensor, block_mask: BlockMask) -> Tensor:
-    """FlexAttention on the CuteDSL Flash kernel. Both block sizes are 128."""
-    return flex_attention(query, key, value, block_mask=block_mask, kernel_options=_CUTEDSL_KERNEL)
+CUTEDSL_KERNEL = {"BACKEND": "FLASH", "BLOCK_M": ATTN_BLOCK, "BLOCK_N": ATTN_BLOCK}
 
 
 @torch.compiler.disable  # the S/128 score matmul is not splittable under dynamic compile
@@ -237,7 +259,7 @@ def sr_nabla_block_mask(  # noqa: PLR0913 — document lengths ride with the mas
     sta: tuple[int, int, int] | None = (11, 7, 7),
     seqlens: Tensor | None = None,
 ) -> BlockMask:
-    """Block mask the SR DiT can hand to :func:`flex_cutedsl`."""
+    """Block mask for :func:`attention_flex_cutedsl`, which runs it on the CuteDSL Flash kernel."""
     mask = nabla_topcdf(query, key, shape, threshold, sta, seqlens)
     return block_mask_from_dense(mask, ATTN_BLOCK)
 
@@ -279,7 +301,7 @@ def attention_flex_cutedsl(  # noqa: PLR0913
     )
     from kandinsky_sr.core.components.model.nn import flex  # noqa: PLC0415
 
-    out = flex(query, key, value, block_mask=block_mask, kernel_options=_CUTEDSL_KERNEL)
+    out = flex(query, key, value, block_mask=block_mask, kernel_options=CUTEDSL_KERNEL)
     out = out.transpose(1, 2).squeeze(0).contiguous().flatten(-2, -1)
     if return_sparsity:
         sparsity = 100.0 * (1 - (1 - block_mask.sparsity() / 100) * (sparse_params["visual_seqlens"].shape[0] - 1))
@@ -287,30 +309,59 @@ def attention_flex_cutedsl(  # noqa: PLR0913
     return out
 
 
+FA4_DISTRIBUTION = "flash-attn-4"
+
+
 def fa4_installed() -> bool:
-    """True when FlexAttention ``BACKEND=FLASH`` can import ``flash_attn.cute``."""
+    """True when the flash-attn-4 distribution is installed and ``flash_attn.cute`` is importable.
+
+    flash-attn 2.8 ships a ``flash_attn.cute`` package as well, without the block-sparse
+    kernels FlexAttention ``BACKEND=FLASH`` imports, so the module alone does not tell the
+    two apart. The metadata alone is not enough either: both distributions write to
+    ``flash_attn/cute``, and uninstalling one can leave the other's metadata without its
+    files. The module check is the one torch runs before it picks FLASH.
+    """
+    try:
+        importlib.metadata.version(FA4_DISTRIBUTION)
+    except importlib.metadata.PackageNotFoundError:
+        return False
     try:
         return importlib.util.find_spec("flash_attn.cute") is not None
     except (ImportError, ValueError):
         return False
 
 
-def resolve_nabla_backend(requested: str) -> str:
-    """Return ``cutedsl`` only when flash-attn-4 is installed.
+CUTEDSL_CAPABILITY_MAJOR = 9
+
+
+def cutedsl_device_supported(device: torch.device) -> bool:
+    """True on SM90 (H100, H200), the only architecture this path was checked on.
+
+    The flash-attn-4 forward kernels for SM80 and SM120 take no block sparsity, and the
+    SM100 path was not checked against the masked reference.
+    """
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == CUTEDSL_CAPABILITY_MAJOR
+
+
+def resolve_nabla_backend(requested: str, device: torch.device) -> str:
+    """Return ``cutedsl`` only with flash-attn-4 installed and an SM90 ``device``.
 
     Otherwise the block-64 NABLA stays in place. Dense flash attention then
     uses flash-attn 2, when that package is installed.
     """
     if requested != "cutedsl":
         return requested
-    if fa4_installed():
-        return "cutedsl"
-    logger.warning(
-        "SR NABLA CuteDSL needs flash-attn-4 (module flash_attn.cute). "
-        "It is not installed, so attention stays on the block-64 NABLA. "
-        "Dense flash paths use flash-attn 2 when the flash extra is installed."
-    )
-    return "flex"
+    if not fa4_installed():
+        logger.info(
+            "SR NABLA CuteDSL needs flash-attn-4 (the flash4 extra; flash-attn 2 does not count). "
+            "It is not installed, so attention stays on the block-64 NABLA."
+        )
+        return "flex"
+    if not cutedsl_device_supported(device):
+        name = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
+        logger.info("SR NABLA CuteDSL runs on SM90 GPUs only; {} stays on the block-64 NABLA.", name)
+        return "flex"
+    return "cutedsl"
 
 
 def install_nabla_cutedsl() -> None:
