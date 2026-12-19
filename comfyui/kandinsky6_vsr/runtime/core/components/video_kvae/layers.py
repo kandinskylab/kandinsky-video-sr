@@ -61,7 +61,10 @@ class WanRMS_norm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
 
     def forward(self, x, *args, **kwargs):
-        return F.normalize(x, dim=1) * self.scale * self.gamma + self.bias
+        out_dtype = self.gamma.dtype if x.dtype == torch.float32 else x.dtype
+        inv = x.norm(dim=1, keepdim=True, dtype=torch.float32).clamp_min_(1e-12).reciprocal_().to(out_dtype)
+        out = x.to(out_dtype).mul(inv).mul_(self.scale).mul_(self.gamma)
+        return out.add_(self.bias) if torch.is_tensor(self.bias) else out
 
 
 class AttentionBlock(nn.Module):
