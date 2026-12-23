@@ -6,14 +6,14 @@ all use that grid, so the reduced matmul is four times smaller than a 64-token
 pool. ``nabla_topcdf_sum`` keeps the slower path (softmax at 64, then a 2×2
 sum) as the reference for the attention-error test.
 
-``install_nabla_cutedsl`` points ``MultiheadSelfAttention.attention_flex`` at
-this path. The factory does that when ``sr.nabla`` is ``cutedsl``.
+The pipeline factory enables this path on the selected DiT instance.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import os
 from typing import Any
 
 import torch
@@ -343,36 +343,40 @@ def cutedsl_device_supported(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == CUTEDSL_CAPABILITY_MAJOR
 
 
-def resolve_nabla_backend(requested: str, device: torch.device) -> str:
-    """Return ``cutedsl`` only with flash-attn-4 installed and an SM90 ``device``.
-
-    Otherwise the block-64 NABLA stays in place. Dense flash attention then
-    uses flash-attn 2, when that package is installed.
-    """
+def select_nabla_backend(requested: str, device: torch.device) -> tuple[str, str | None]:
+    """Resolve the backend for one pipeline and report why it fell back to Flex."""
     if requested != "cutedsl":
-        return requested
-    if not fa4_installed():
-        logger.info(
-            "SR NABLA CuteDSL needs flash-attn-4 (the flash4 extra; flash-attn 2 does not count). "
-            "It is not installed, so attention stays on the block-64 NABLA."
-        )
-        return "flex"
-    if not cutedsl_device_supported(device):
+        return requested, None
+    if tuple(map(int, torch.__version__.split(".")[:2])) < (2, 11):
+        reason = "CuteDSL NABLA requires PyTorch >= 2.11"
+    elif not fa4_installed():
+        reason = "CuteDSL NABLA requires flash-attn-4 (install the flash4 extra)"
+    elif not cutedsl_device_supported(device):
         name = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
-        logger.info("SR NABLA CuteDSL runs on SM90 GPUs only; {} stays on the block-64 NABLA.", name)
-        return "flex"
-    return "cutedsl"
+        reason = f"CuteDSL NABLA requires SM90, got {name}"
+    else:
+        # TORCHDYNAMO_DISABLE can turn torch.compile into an identity
+        # decorator even when torch._dynamo.config.disable is false.
+        if torch._dynamo.config.disable or os.getenv("TORCHDYNAMO_DISABLE") == "1":
+            raise RuntimeError(
+                "CuteDSL NABLA requires torch.compile to isolate tiles. "
+                "Unset TORCHDYNAMO_DISABLE and TORCH_COMPILE_DISABLE before starting Python."
+            )
+        return "cutedsl", None
+    logger.info("{}. Using block-64 FlexAttention.", reason)
+    return "flex", reason
 
 
-def install_nabla_cutedsl() -> None:
-    """Point SR self-attention at :func:`attention_flex_cutedsl`. Idempotent."""
-    if install_nabla_cutedsl.done:  # type: ignore[attr-defined]
-        return
+def resolve_nabla_backend(requested: str, device: torch.device) -> str:
+    """Return the usable backend for this device."""
+    return select_nabla_backend(requested, device)[0]
+
+
+def install_nabla_cutedsl(dit: torch.nn.Module) -> None:
+    """Enable block-128 NABLA only on this DiT's self-attention layers."""
     from kandinsky_sr.core.components.model.nn import MultiheadSelfAttention  # noqa: PLC0415
 
-    MultiheadSelfAttention.attention_flex = attention_flex_cutedsl  # type: ignore[method-assign]
-    install_nabla_cutedsl.done = True  # type: ignore[attr-defined]
+    for layer in dit.modules():
+        if isinstance(layer, MultiheadSelfAttention):
+            layer.use_cutedsl = True
     logger.info("SR NABLA: topcdf block 128 via FlexAttention BACKEND=FLASH")
-
-
-install_nabla_cutedsl.done = False  # type: ignore[attr-defined]

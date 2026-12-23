@@ -10,7 +10,7 @@ Schema: [`SRConfig`](../src/kandinsky_sr/pipeline/config.py). The same section w
 | `resolution_scale` | `2.25` | Total upscale factor: `2`, `4`, or `2.25` (x1.125 pixel pre-upscale + x2 tiling). |
 | `num_steps` | `5` | Denoising grid points per tile (N points = N−1 steps). Ignored by π-Flow-distilled checkpoints (they run at the trained nfe). |
 | `vae_backend` | `split_eager` | How the KVAE runs: `split_eager`, `split`, `eager`, `torch` or `magi`. See [KVAE backends](#kvae-backends) below. |
-| `nabla` | `cutedsl` | Sparse self-attention. `cutedsl` mean-pools each 8×16 tile, takes top-cdf and runs FlexAttention CuteDSL at block 128; it is 12–15% faster than `flex` on H100. It needs flash-attn-4 (the `flash4` extra) and an SM90 GPU (H100, H200); otherwise the load stays on `flex`, the block-64 NABLA that Diffusers runs. The two select different blocks, so their outputs differ slightly; see [benchmarks.md](benchmarks.md#attention-cutedsl-and-flex). |
+| `nabla` | `cutedsl` | Sparse self-attention. `cutedsl` mean-pools each 8×16 tile, takes top-cdf and runs FlexAttention CuteDSL at block 128; it is 12–15% faster than `flex` on H100. It needs PyTorch 2.11 or later, flash-attn-4 (the `flash4` extra) and an SM90 GPU (H100, H200); otherwise the load stays on `flex`, the block-64 NABLA that Diffusers runs. The two select different blocks, so their outputs differ slightly; see [benchmarks.md](benchmarks.md#attention-cutedsl-and-flex). |
 | `device` | `cuda:0` | CUDA device the pipeline runs on; `--device` overrides. |
 | `seed` | `42` | Noise seed (per-tile-chunk deterministic). |
 | `tiles_batch_size` | `1` | Tiles per DiT call; larger = better GPU utilisation, more peak memory. |
@@ -24,6 +24,19 @@ Schema: [`SRConfig`](../src/kandinsky_sr/pipeline/config.py). The same section w
 | `instruct_type_override` | `noise` | Post-load DiT `instruct_type` override (`noise` starts denoising from the LQ latent); `null` keeps the checkpoint config's value. |
 | `dit_overrides` | `null` | Extra `KEY: VALUE` attribute overrides applied to the loaded DiT via `setattr`. |
 | `enabled`, `mode`, `kvae_bridge`, `source_vae_path` | — | k6-embedded route only (`kandy generate` with SR); ignored by the standalone `kandy-sr` CLI. |
+
+## NABLA backend selection
+
+Each pipeline selects its own backend. After calling `load_sr_pipeline`, check
+`pipe.nabla_backend` and `pipe.nabla_fallback_reason` when recording benchmarks.
+The latter is `None` if the requested backend was selected. CuteDSL accelerates
+top-CDF NABLA on compatible 128-token grids. Other attention patterns keep their
+standard implementation.
+
+Keep `torch.compile` enabled for sparse attention, including with `vae_backend: split_eager`.
+That setting controls KVAE compilation only. Eager FlexAttention can ignore the block
+lists that isolate tiles, so the pipeline stops if sparse attention runs uncompiled.
+Unset `TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python.
 
 ## KVAE backends
 

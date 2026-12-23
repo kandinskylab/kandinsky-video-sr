@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -156,7 +159,56 @@ def test_flash_attn_4_distribution_and_module_enable_cutedsl(monkeypatch: pytest
     assert nabla_cutedsl.fa4_installed()
 
 
+def test_cutedsl_requires_compiled_flex(monkeypatch) -> None:
+    monkeypatch.setattr(torch, "__version__", "2.11.0")
+    monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: True)
+    monkeypatch.setattr(nabla_cutedsl, "cutedsl_device_supported", lambda _: True)
+    monkeypatch.setattr(torch._dynamo.config, "disable", True)
+    with pytest.raises(RuntimeError, match="requires torch.compile"):
+        nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA)
+
+
+def test_dynamo_disabled_before_import_cannot_mix_tiles():
+    script = """
+import torch
+from kandinsky_sr.core.components.model.nn import flex
+from kandinsky_sr.core.components.model import nabla_cutedsl as n
+torch.__version__ = "2.11.0"
+n.fa4_installed = lambda: True
+n.cutedsl_device_supported = lambda _: True
+
+q = torch.zeros(1, 1, 256, 64)
+v = torch.zeros_like(q)
+v[:, :, 128:] = 1
+mask = n.block_mask_from_dense(torch.eye(2, dtype=torch.bool).view(1, 1, 2, 2))
+for call in (
+    lambda: n.resolve_nabla_backend("cutedsl", torch.device("cuda")),
+    lambda: flex(q, q, v, block_mask=mask, kernel_options=n.CUTEDSL_KERNEL),
+    lambda: flex(q, q, v, block_mask=mask),
+):
+    try:
+        call()
+    except RuntimeError as err:
+        assert "requires torch.compile" in str(err), err
+    else:
+        raise AssertionError("uncompiled block-only mask was allowed")
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "TORCHDYNAMO_DISABLE": "1", "CUDA_VISIBLE_DEVICES": ""},
+        check=True,
+    )
+
+
+def test_torch_210_reports_fallback_reason(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.10.0+cu128")
+    backend, reason = nabla_cutedsl.select_nabla_backend("cutedsl", _CUDA)
+    assert backend == "flex"
+    assert "2.11" in reason
+
+
 def test_cutedsl_falls_back_to_flex_without_fa4(monkeypatch) -> None:
+    monkeypatch.setattr(torch, "__version__", "2.11.0+cu128")
     monkeypatch.setattr(nabla_cutedsl, "cutedsl_device_supported", lambda _: True)
     monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: False)
     assert nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) == "flex"
@@ -172,6 +224,7 @@ def test_cutedsl_falls_back_to_flex_without_fa4(monkeypatch) -> None:
 def test_cutedsl_runs_only_on_sm90(monkeypatch, capability: tuple[int, int], expected: str) -> None:
     """FA4 in the flash4 extra applies FlexAttention block sparsity on SM90; elsewhere it is unchecked or missing."""
     monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: True)
+    monkeypatch.setattr(torch, "__version__", "2.11.0+cu128")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "GPU")
     assert nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) == expected
@@ -182,19 +235,47 @@ def test_cutedsl_stays_on_flex_off_cuda(monkeypatch) -> None:
     assert nabla_cutedsl.resolve_nabla_backend("cutedsl", torch.device("cpu")) == "flex"
 
 
-def test_install_points_sr_attention_at_cutedsl() -> None:
+def test_install_only_affects_the_target_dit() -> None:
     from kandinsky_sr.core.components.model.nn import MultiheadSelfAttention  # noqa: PLC0415
 
+    target = torch.nn.Sequential(MultiheadSelfAttention(64, 64))
+    other = MultiheadSelfAttention(64, 64)
     original = MultiheadSelfAttention.attention_flex
-    install_nabla_cutedsl.done = False  # type: ignore[attr-defined]
-    try:
-        install_nabla_cutedsl()
-        assert MultiheadSelfAttention.attention_flex is nabla_cutedsl.attention_flex_cutedsl
-        install_nabla_cutedsl()
-        assert MultiheadSelfAttention.attention_flex is nabla_cutedsl.attention_flex_cutedsl
-    finally:
-        MultiheadSelfAttention.attention_flex = original
-        install_nabla_cutedsl.done = False  # type: ignore[attr-defined]
+    install_nabla_cutedsl(target)
+    install_nabla_cutedsl(target)
+    assert target[0].use_cutedsl
+    assert not other.use_cutedsl
+    assert not MultiheadSelfAttention(64, 64).use_cutedsl
+    assert MultiheadSelfAttention.attention_flex is original
+
+
+def test_only_compatible_calls_on_the_selected_model_use_cutedsl(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kandinsky_sr.core.components.model import nn  # noqa: PLC0415
+
+    target = nn.MultiheadSelfAttention(64, 64)
+    other = nn.MultiheadSelfAttention(64, 64)
+    install_nabla_cutedsl(target)
+    calls = []
+
+    def record_flash(_layer, _q, _k, v, _params):
+        calls.append("cutedsl")
+        return v.flatten(1)
+
+    def record_flex(_layer, _q, _k, v, **_kwargs):
+        calls.append("flex")
+        return v.flatten(1)
+
+    monkeypatch.setattr(nn, "attention_flex_cutedsl", record_flash)
+    monkeypatch.setattr(nn.MultiheadSelfAttention, "attention_flex", record_flex)
+    x = torch.randn(128, 64)
+    rope = torch.eye(2)
+    lengths = torch.tensor([0, 1])
+    params = {"attention_type": "nabla", "method": "topcdf", "visual_shape": (1, 8, 16)}
+    target(x, rope, lengths, params)
+    other(x, rope, lengths, params)
+    target(x, rope, lengths, {**params, "method": "topk"})
+    target(x, rope, lengths, {**params, "visual_shape": (1, 16, 8)})
+    assert calls == ["cutedsl", "flex", "flex", "flex"]
 
 
 def _two_document_mask() -> torch.Tensor:
@@ -221,8 +302,8 @@ def test_block_mask_mod_is_not_the_default_noop() -> None:
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not nabla_cutedsl.fa4_installed(),
-    reason="needs CUDA and flash-attn-4",
+    not torch.cuda.is_available() or nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) != "cutedsl",
+    reason="needs SM90, PyTorch 2.11+ and flash-attn-4",
 )
 def test_flash_backend_honors_the_block_mask() -> None:
     """FlexAttention BACKEND=FLASH matches dense attention under the same block mask."""

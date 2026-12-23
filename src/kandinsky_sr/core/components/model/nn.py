@@ -21,6 +21,7 @@ except ImportError:
 
 from kandinsky_sr.core.components.model.kv_cache import assemble_cached_attention_inputs
 from kandinsky_sr.core.components.model.logger import ModelLogger
+from kandinsky_sr.core.components.model.nabla_cutedsl import attention_flex_cutedsl, sr_sequence_fits_cutedsl
 from kandinsky_sr.core.components.model.utils import (
     FRACTAL_BLOCK_SIZE,
     framewise_causal_dense,
@@ -132,7 +133,16 @@ def _ensure_nabla_compatible_flex_bwd_configs() -> None:
 
 _ensure_nabla_compatible_flex_bwd_configs()
 
-flex = torch.compile(flex_attention, mode="max-autotune-no-cudagraphs", dynamic=True)
+
+def _masked_flex_attention(*args: Any, **kwargs: Any) -> Tensor:
+    # Eager FlexAttention ignores full-block lists. Those lists carry the
+    # boundaries between independent tiles for both NABLA block sizes.
+    if not torch.compiler.is_compiling() and kwargs.get("block_mask") is not None:
+        raise RuntimeError("Block-sparse NABLA requires torch.compile to isolate tiles")
+    return flex_attention(*args, **kwargs)
+
+
+flex = torch.compile(_masked_flex_attention, mode="max-autotune-no-cudagraphs", dynamic=True)
 
 # Without FA3 the only varlen entry points available are FA2's
 # ``flash_attn_varlen_*_func``, whose C++ binding declares ``max_seqlen_q``/
@@ -655,6 +665,7 @@ class MultiheadSelfAttention(nn.Module):
         if num_channels % head_dim != 0:
             msg = "num_channels must be divisible by head_dim"
             raise ValueError(msg)
+        self.use_cutedsl = False
         self.num_heads = num_channels // head_dim
 
         self.to_query = nn.Linear(num_channels, num_channels, bias=True)
@@ -945,7 +956,15 @@ class MultiheadSelfAttention(nn.Module):
         query = apply_rotary(query, rope).type_as(query)
         key = apply_rotary(key, rope).type_as(key)
 
-        if sparse_params is not None:
+        if (
+            self.use_cutedsl
+            and sparse_params is not None
+            and sparse_params["attention_type"] == "nabla"
+            and sparse_params.get("method") == "topcdf"
+            and sr_sequence_fits_cutedsl(*sparse_params["visual_shape"])
+        ):
+            out = attention_flex_cutedsl(self, query, key, value, sparse_params)
+        elif sparse_params is not None:
             out = self.attention_flex(query, key, value, sparse_params=sparse_params)
         else:
             out = self.scaled_dot_product_attention(query, key, value, cu_seqlens)
