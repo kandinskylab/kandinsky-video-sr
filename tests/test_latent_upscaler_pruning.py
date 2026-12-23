@@ -131,6 +131,32 @@ def test_outputs_stay_bit_identical(target_scale: str, latents: torch.Tensor) ->
     torch.testing.assert_close(upscale(upscaler, latents), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("target_scale", "options", "container"),
+    [
+        ("2x", {"enable_x2_entry": True}, "x2_branch"),
+        ("4x", {"num_pre_blocks": 0}, "pre_blocks"),
+        ("4x", {"num_mid_blocks": 0}, "mid_blocks"),
+        ("4x", {"num_post_blocks": 0}, "post_blocks"),
+    ],
+)
+def test_pruning_preserves_required_containers(
+    target_scale: str, options: dict[str, Any], container: str, latents: torch.Tensor
+) -> None:
+    """Direct method calls and iteration over empty stages do not trigger forward hooks."""
+    config = MultiScaleModelConfig(in_channels=IN_CHANNELS, hidden_channels=8, **options)
+    torch.manual_seed(42)
+    upscaler = build_upsampler(config).eval()
+    upscaler.target_scale = target_scale
+    expected = upscale(upscaler, latents)
+
+    freed = drop_unused_modules(upscaler, config)
+
+    assert container not in freed
+    assert "mid_output_head" in freed
+    torch.testing.assert_close(upscale(upscaler, latents), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("target_scale", ["2x", "4x"])
 def test_only_modules_forward_never_runs_are_freed(target_scale: str) -> None:
     upscaler, config = build(target_scale)
