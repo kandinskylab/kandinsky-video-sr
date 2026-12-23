@@ -37,35 +37,54 @@ def cast_tuple(t: Union[int, Tuple[int]], length: int = 1) -> Tuple[int]:
     return t if isinstance(t, tuple) else ((t,) * length)
 
 
+# piece_1 has four 3x3 convolutions and a stride-2 downsample. Round its
+# radius of five cells up to the stride on the feature map after piece_0.
+_PIECE_1_HALO = 6
+# The first cut in forward_4/4w precedes piece_0 (radius 6 in pixels).
+# Stitching after piece_1 needs another 5 cells at stride 2.
+_FOUR_TILE_HALO = 6 + 5 * 2
+
+
+def _encoder_halo(downs: int) -> int:
+    """Input pixels needed on each side when stitching *final* latents."""
+    stride = 2**downs
+    # conv_in, then four 3x3 convolutions and a downsample at each scale.
+    # At the final scale the last level and mid each have four convolutions,
+    # followed by conv_out. Pointwise and temporal ops add no spatial context.
+    radius = 1 + 5 * (stride - 1) + (4 + 4 + 1) * stride
+    return math.ceil(radius / stride) * stride
+
+
 def get_n_tile_log(t_h_w: Tuple[int, int, int], max_channels: int, exact: bool) -> float:
 
-    SPLIT_INFO = {1: (1, 2, 1, 2, 6, 0), 2: (2, 2, 2, 2, 12, 6)}
+    # Estimate the largest tile in input pixels. The second cut is made
+    # on the half-resolution feature map, so its halo counts twice here.
+    SPLIT_INFO = {
+        1: (1, 2, 1, 2, 2 * _PIECE_1_HALO, 0),
+        2: (2, 2, 2, 2, _FOUR_TILE_HALO, 2 * _PIECE_1_HALO),
+    }
     T, H, W = t_h_w
     n_tiles_log = -33 + math.log2(T) + math.log2(H) + math.log2(W) + math.log2(max_channels)
-    if n_tiles_log < 0:
-        return n_tiles_log
-    # Levels above 2 have no schedule. Return the raw estimate so the caller
-    # can cut the frame instead of indexing SPLIT_INFO and raising KeyError.
-    if math.ceil(n_tiles_log) > 2:
-        return n_tiles_log
-
     if W > H:
         H, W = W, H
 
     for _ in range(2):
-   
-        t_scale, h_scale, w_scale, ch_mult, offset_1, offset_2 = SPLIT_INFO[int(math.ceil(n_tiles_log))]
+        # Including the halo can raise the level on the second iteration.
+        # encode() handles both the untiled case and recursive outer cuts.
+        level = math.ceil(n_tiles_log)
+        if level not in SPLIT_INFO:
+            return n_tiles_log
+        t_scale, h_scale, w_scale, ch_mult, offset_1, offset_2 = SPLIT_INFO[level]
         hw_scale = h_scale * 2
         ch = max_channels * ch_mult
         if not exact:
             offset_1, offset_2 = 0, 0
 
-        n1 = (
-            math.log2((T - 1) // t_scale + 1) + math.log2(ch) 
-            + math.log2(H) + math.log2(W) - 2 * math.log2(h_scale)
-        )
+        n1 = math.log2((T - 1) // t_scale + 1) + math.log2(ch) + math.log2(H) + math.log2(W) - 2 * math.log2(h_scale)
         n2 = (
-            math.log2(T) + math.log2(max_channels) + 2 * math.log2(hw_scale)
+            math.log2(T)
+            + math.log2(max_channels)
+            + 2 * math.log2(hw_scale)
             + math.log2(math.ceil((H + 2 * offset_1 * (h_scale - 1)) / h_scale / hw_scale))
             + math.log2(math.ceil((W + 2 * offset_2 * (w_scale - 1)) / w_scale / hw_scale))
         )
@@ -79,12 +98,6 @@ def spatial_after_downsamples(length: int, downs: int) -> int:
     for _ in range(downs):
         length = (length - 1) // 2 + 1
     return length
-
-
-# forward_4 keeps 24 input pixels of context (12 on the map after piece_0).
-# Pixel-unshuffle needs each tile divisible by 16, so the outer cut rounds
-# that context up to 32 and still covers the seam.
-_OUTER_HALO = 32
 
 
 def get_offset(offset: int, idx: int, N: int, downscale: int = 1) -> Tuple[int, int, int]:
@@ -193,7 +206,7 @@ class EffDownsampleV2(nn.Module):
     def temporal(self, x: Tensor) -> Tensor:
         b, c, t, h, w = x.shape
         if t == 1:
-            return x
+            return x + self.temporal_conv(x)
 
         full_interp = torch.empty((b, c, 1 + t // self.factor, h, w), **get_context(x))
         full_interp[:, :, :1] = x[:, :, :1]
@@ -369,7 +382,7 @@ class SplitEncoder3D(nn.Module):
         """2 tiles"""
         x = self.piece_0(x)
         _, _, T, H, W = x.shape
-        offset = 6 if offset_flag else 0
+        offset = _PIECE_1_HALO if offset_flag else 0
         z = torch.empty((1, 2 * self.ch, T, H // 2, W // 2), **get_context(x))
         Hi, Wj = H // h_split, W // w_split
         Hi2, Wj2 = Hi // 2, Wj // 2
@@ -387,9 +400,8 @@ class SplitEncoder3D(nn.Module):
 
     def forward_4(self, x: Tensor, offset_flag=False) -> Tensor:
         """4 tiles (2hx2w grid)."""
-        ## NOTE: offset_1, offset_2 = (12, 6) or (16, 6)
         _, _, T, H, W = x.shape
-        offset_1, offset_2 = (12, 6) if offset_flag else (0, 0)
+        offset_1, offset_2 = (_FOUR_TILE_HALO, _PIECE_1_HALO) if offset_flag else (0, 0)
         z = torch.empty((1, 2 * self.ch, (T-1) // 2 + 1, H // 4, W // 4), **get_context(x))
         H2, H8, W4, W8 = H // 2, H // 8, W // 4, W // 8
         for i in range(2):
@@ -408,9 +420,8 @@ class SplitEncoder3D(nn.Module):
 
     def forward_4w(self, x: Tensor, offset_flag=False) -> Tensor:
         """4 tiles (2wx2h grid)."""
-        ## NOTE: offset_1, offset_2 = (12, 6) or (16, 6)
         _, _, T, H, W = x.shape
-        offset_1, offset_2 = (12, 6) if offset_flag else (0, 0)
+        offset_1, offset_2 = (_FOUR_TILE_HALO, _PIECE_1_HALO) if offset_flag else (0, 0)
         z = torch.empty((1, 2 * self.ch, (T-1) // 2 + 1, H // 4, W // 4), **get_context(x))
         H4, H8, W2, W8 = H // 4, H // 8, W // 2, W // 8
         for j in range(2):
@@ -589,10 +600,13 @@ class SplitVAE(nn.Module):
         along_height = height >= width
         length = height if along_height else width
         mid = (length // 2) // spatial * spatial
-        halo = _OUTER_HALO if exact else 0
-        if mid < spatial or length - mid < spatial or mid <= halo or length - mid <= halo:
-            raise NotImplementedError(
-                f"encoder tiling stops at 4 tiles; {height}x{width} cannot be split further"
+        halo = _encoder_halo(downs) if exact else 0
+        # Both recursive calls must shrink, even when the frame count alone
+        # forces a split. Never shorten the context silently in exact mode.
+        if min(mid, length - mid) <= halo:
+            raise ValueError(
+                f"Cannot split {height}x{width} further with a {halo}-pixel encoder halo. "
+                "Reduce the number of input frames."
             )
         if along_height:
             left_in = x[:, :, :, : mid + halo, :]
@@ -634,9 +648,8 @@ class SplitVAE(nn.Module):
 def read_kvae_state(path: str) -> Dict[str, Tensor]:
     """Load a flat KVAE state dict from safetensors or a training ``.ckpt``.
 
-    The training file is ``{"state_dict": ...}``. Key names are rewritten the
-    same way as ``CachedCausalVAE.init_from_ckpt``: drop ``loss.*`` and decoder
-    upsamples, and shorten the conv wrappers the release format already flattened.
+    Keep upsample weights and the encoder temporal names used for fitted
+    kernel checksums, as in ``CachedCausalVAE.init_from_ckpt``.
     """
     if str(path).endswith(".safetensors"):
         return safetensors_load_file(str(path), device="cpu")
@@ -646,13 +659,12 @@ def read_kvae_state(path: str) -> Dict[str, Tensor]:
     for key, value in state.items():
         if key.startswith("loss."):
             continue
-        if key.startswith("decoder") and "upsample" in key:
-            continue
-        if ".conv_b.conv" in key:
-            key = key.replace(".conv_b.conv", ".conv_b")
-        elif ".conv_y.conv" in key:
-            key = key.replace(".conv_y.conv", ".conv_y")
-        elif key.endswith("sample.temporal_conv.conv.weight") or key.endswith("sample.temporal_conv.conv.bias"):
+        if key.startswith("decoder"):
+            if "upsample" not in key:
+                key = key.replace(".conv_b.conv", ".conv_b").replace(".conv_y.conv", ".conv_y")
+        elif "encoder.down" not in key and key.endswith(
+            ("sample.temporal_conv.conv.weight", "sample.temporal_conv.conv.bias")
+        ):
             key = key.replace(".temporal_conv.conv.", ".temporal_conv.")
         renamed[key] = value
     return renamed

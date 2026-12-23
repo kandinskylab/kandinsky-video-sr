@@ -11,13 +11,17 @@ import pytest
 import torch
 from torch import nn
 
-from kandinsky_sr.core.components.split_vae import compile_switch
+from kandinsky_sr.core.components.split_vae import compile_switch, split_kvae
 from kandinsky_sr.core.components.split_vae.adapter import SplitSRVAE
+from kandinsky_sr.core.components.split_vae.split_decoder import SplitDecoder3D
 from kandinsky_sr.core.components.split_vae.split_kvae import (
+    DEFAULT_TEMPORAL_ASSETS,
+    EffDownsampleV2,
+    SplitEncoder3D,
+    SplitVAE,
     _check_fitted_temporal,
     get_n_tile_log,
     read_kvae_state,
-    spatial_after_downsamples,
 )
 
 _PIXEL_MIDPOINT = 128.0
@@ -85,16 +89,90 @@ def test_large_frame_estimate_skips_the_missing_split_level() -> None:
     assert get_n_tile_log((121, 1080, 1920), 128, True) <= four_tiles
 
 
-def test_outer_halo_lands_on_the_latent_grid() -> None:
-    downs = 4
-    spatial = 2**downs
-    length = 2560
-    halo = 32
-    mid = (length // 2) // spatial * spatial
-    extra = spatial_after_downsamples(mid + halo, downs) - spatial_after_downsamples(mid, downs)
-    assert extra == halo // spatial
-    kept = spatial_after_downsamples(mid, downs) + spatial_after_downsamples(length - mid, downs)
-    assert kept == spatial_after_downsamples(length, downs)
+@pytest.mark.parametrize("shape", [(281, 720, 1280), (289, 720, 1280), (121, 1056, 2048), (121, 1088, 1968)])
+def test_halo_can_push_tile_level_above_four(shape):
+    four_tiles = 2
+    assert get_n_tile_log(shape, 128, True) > four_tiles
+
+
+def test_exact_untiled_boundary():
+    assert get_n_tile_log((1, 8192, 8192), 128, True) == 0
+
+
+@pytest.mark.parametrize("channels", [256, 512])
+def test_first_frame_matches_longer_input(channels: int):
+    layer = EffDownsampleV2(channels // 2, compress_time=True)
+    weights = torch.load(DEFAULT_TEMPORAL_ASSETS / f"t4hw16ch{channels}.pt", map_location="cpu", weights_only=True)
+    layer.temporal_conv.load_state_dict(weights)
+    x = torch.randn(1, channels, 5, 4, 4, generator=torch.Generator().manual_seed(42))
+    with torch.inference_mode(), compile_switch.split_compile_mode(False):
+        torch.testing.assert_close(layer.temporal(x[:, :, :1]), layer.temporal(x)[:, :, :1])
+
+
+def _encoder_only(ch: int) -> SplitVAE:
+    model = SplitVAE.__new__(SplitVAE)
+    nn.Module.__init__(model)
+    model.encoder = SplitEncoder3D(
+        ch=ch,
+        ch_mult=(0.125, 1, 2, 4, 8),
+        z_channels=8,
+        temporal_compress_start_level=1,
+        padding_mode="zeros",
+    )
+    return model.eval()
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("outer", [False, True], ids=["four_tiles", "recursive"])
+def test_exact_encoder_matches_untiled_across_seams(monkeypatch, vertical, outer):
+    """Force the large-video paths on a small input so a full FP64 reference fits on CPU."""
+    with torch.random.fork_rng(devices=[]), torch.no_grad(), compile_switch.split_compile_mode(False):
+        torch.manual_seed(42)
+        model = _encoder_only(16).double()
+        # An odd number of latent columns also exercises unequal halves.
+        long_side = 656
+        x = torch.randn(1, 3, 1, 64, long_side, dtype=torch.float64)
+        if vertical:
+            x = x.transpose(-2, -1).contiguous()
+        expected = model.encoder.forward_1(x)
+        calls = []
+
+        def tile_level(shape, channels, exact):
+            assert exact
+            calls.append(shape)
+            return 3 if outer and max(shape[1:]) == long_side else 2
+
+        monkeypatch.setattr(split_kvae, "get_n_tile_log", tile_level)
+        actual = model.encode(x, exact=True)
+        assert len(calls) == (3 if outer else 1)
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("shape", [(289, 720, 1280), (121, 1440, 2560), (361, 2160, 3840)])
+def test_recursive_encoder_preserves_shape_and_tile_budget(shape):
+    with torch.device("meta"), torch.no_grad(), compile_switch.split_compile_mode(False):
+        model = _encoder_only(128)
+        tile_sizes = []
+
+        def capture_size(module, args):
+            # The first full-width feature map in piece_1 is the limiting allocation.
+            x = args[0]
+            tile_sizes.append(model.encoder.ch * x.shape[2] * x.shape[3] * x.shape[4])
+
+        model.encoder.down[1].block[0].register_forward_pre_hook(capture_size)
+        result = model.encode(torch.empty(1, 3, *shape))
+        t, h, w = shape
+        single_grid_tiles = 4
+        assert len(tile_sizes) > single_grid_tiles
+        assert max(tile_sizes) <= 2**31
+        assert result.shape == (1, 8, (t - 1) // 4 + 1, h // 16, w // 16)
+
+
+def test_encoder_stops_when_halo_would_repeat_input():
+    with torch.device("meta"):
+        model = _encoder_only(128)
+        with pytest.raises(ValueError, match="Reduce the number of input frames"):
+            model.encode(torch.empty(1, 3, 1201, 448, 448))
 
 
 def test_training_ckpt_keys_are_flattened(tmp_path: Path) -> None:
@@ -105,6 +183,7 @@ def test_training_ckpt_keys_are_flattened(tmp_path: Path) -> None:
             "state_dict": {
                 "loss.foo": weight,
                 "decoder.up.0.upsample.weight": weight,
+                "encoder.down.2.downsample.temporal_conv.conv.weight": weight,
                 "decoder.conv_b.conv.weight": weight,
                 "encoder.down.1.downsample.temporal_conv.0.conv.weight": weight,
                 "regularizer.sample.temporal_conv.conv.bias": weight,
@@ -114,10 +193,24 @@ def test_training_ckpt_keys_are_flattened(tmp_path: Path) -> None:
     )
     state = read_kvae_state(str(path))
     assert "loss.foo" not in state
-    assert "decoder.up.0.upsample.weight" not in state
+    assert "decoder.up.0.upsample.weight" in state
     assert "decoder.conv_b.weight" in state
+    assert "encoder.down.2.downsample.temporal_conv.conv.weight" in state
     assert "encoder.down.1.downsample.temporal_conv.0.conv.weight" in state
     assert "regularizer.sample.temporal_conv.bias" in state
+
+
+def test_training_ckpt_keeps_every_decoder_parameter(tmp_path: Path):
+    with torch.device("meta"):
+        decoder = SplitDecoder3D(
+            ch=128, ch_mult=(0.125, 1, 2, 4, 8), out_ch=3, z_channels=64, zq_ch=64, norm_type="rms_norm"
+        )
+    path = tmp_path / "kvae.ckpt"
+    state = {"decoder." + key: tensor for key, tensor in decoder.state_dict().items()}
+    assert any(".upsample." in key for key in state)
+    torch.save({"state_dict": state}, path)
+    loaded = read_kvae_state(str(path))
+    decoder.load_state_dict({k.removeprefix("decoder."): v for k, v in loaded.items()}, strict=True)
 
 
 def test_fitted_temporal_checksum_is_required(tmp_path: Path) -> None:
