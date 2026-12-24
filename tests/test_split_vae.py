@@ -148,8 +148,28 @@ def test_exact_encoder_matches_untiled_across_seams(monkeypatch, vertical, outer
         torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-12)
 
 
-@pytest.mark.parametrize("shape", [(289, 720, 1280), (121, 1440, 2560), (361, 2160, 3840)])
-def test_recursive_encoder_preserves_shape_and_tile_budget(shape):
+@pytest.mark.parametrize("vertical", [False, True])
+def test_default_recursive_encoder_uses_two_latent_cells_per_side(monkeypatch, vertical):
+    with torch.random.fork_rng(devices=[]), torch.no_grad(), compile_switch.split_compile_mode(False):
+        torch.manual_seed(42)
+        model = _encoder_only(16).double()
+        x = torch.randn(1, 3, 5, 64, 656, dtype=torch.float64)
+        if vertical:
+            x = x.transpose(-2, -1).contiguous()
+        axis = -2 if vertical else -1
+        # The stride-aligned midpoint is 320. Encode each half with 32 extra pixels.
+        left = model.encoder.forward_1(x.narrow(axis, 0, 352))
+        right = model.encoder.forward_1(x.narrow(axis, 288, 368))
+        expected = torch.cat((left.narrow(axis, 0, 20), right.narrow(axis, 2, 21)), dim=axis)
+        monkeypatch.setattr(split_kvae, "get_n_tile_log", lambda shape, *_: 3 if shape[1:] == x.shape[-2:] else 2)
+        torch.testing.assert_close(model.encode(x), expected, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("shape", "tile_limit"),
+    [((289, 720, 1280), 8), ((121, 1440, 2560), 8), ((361, 1088, 1920), 16), ((361, 2160, 3840), 64)],
+)
+def test_recursive_encoder_preserves_shape_and_tile_budget(shape, tile_limit):
     with torch.device("meta"), torch.no_grad(), compile_switch.split_compile_mode(False):
         model = _encoder_only(128)
         tile_sizes = []
@@ -163,7 +183,7 @@ def test_recursive_encoder_preserves_shape_and_tile_budget(shape):
         result = model.encode(torch.empty(1, 3, *shape))
         t, h, w = shape
         single_grid_tiles = 4
-        assert len(tile_sizes) > single_grid_tiles
+        assert single_grid_tiles < len(tile_sizes) <= tile_limit
         assert max(tile_sizes) <= 2**31
         assert result.shape == (1, 8, (t - 1) // 4 + 1, h // 16, w // 16)
 
@@ -172,7 +192,7 @@ def test_encoder_stops_when_halo_would_repeat_input():
     with torch.device("meta"):
         model = _encoder_only(128)
         with pytest.raises(ValueError, match="Reduce the number of input frames"):
-            model.encode(torch.empty(1, 3, 1201, 448, 448))
+            model.encode(torch.empty(1, 3, 1201, 448, 448), exact=True)
 
 
 def test_training_ckpt_keys_are_flattened(tmp_path: Path) -> None:

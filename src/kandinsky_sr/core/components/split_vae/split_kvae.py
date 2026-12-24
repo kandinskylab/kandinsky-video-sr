@@ -43,6 +43,8 @@ _PIECE_1_HALO = 6
 # The first cut in forward_4/4w precedes piece_0 (radius 6 in pixels).
 # Stitching after piece_1 needs another 5 cells at stride 2.
 _FOUR_TILE_HALO = 6 + 5 * 2
+# Two latent cells per side at stride 16. Bound repeated work on large clips.
+_OUTER_HALO = 32
 
 
 def _encoder_halo(downs: int) -> int:
@@ -414,6 +416,8 @@ class SplitEncoder3D(nn.Module):
                 y = self.piece_1(y0[:, :, :, :, w4l:w4r])
                 y = y[:, :, :, offset_h:H8 + offset_h, offset_w:W8 + offset_w]
                 z[0, :, :, h8l:h8r, w8l:w8r] = self.piece_1a(y)
+                del y
+            del y0
         x = self.piece_2(z)
         return x
     
@@ -434,6 +438,8 @@ class SplitEncoder3D(nn.Module):
                 y = self.piece_1(y0[:, :, :, h4l:h4r, :])
                 y = y[:, :, :, offset_h:H8 + offset_h, offset_w:W8 + offset_w]
                 z[0, :, :, h8l:h8r, w8l:w8r] = self.piece_1a(y)
+                del y
+            del y0
         x = self.piece_2(z)
         return x
 
@@ -560,12 +566,18 @@ class SplitVAE(nn.Module):
 
         return cache
 
-    def encode(self, x: Tensor, exact: bool = True) -> Tensor:
+    def encode(self, x: Tensor, exact: Optional[bool] = None) -> Tensor:
+        """Use 32 pixels of context per side for recursive cuts by default.
+
+        The bounded overlap can change latents near a seam. Pass exact=True
+        for full receptive-field context, or False to disable all overlap.
+        """
         N, _, T, H, W = x.shape
         if N > 1:
             raise Exception("Batch size greater than 1 is not supported.")
         # For 4x16x16 with downsample_version=2, channels double at each level
-        n_tiles_log = get_n_tile_log((T, H, W), self.encoder.ch, exact)
+        overlap = exact is not False
+        n_tiles_log = get_n_tile_log((T, H, W), self.encoder.ch, overlap)
         if n_tiles_log > 2:
             return self._encode_spatial_halves(x, exact)
 
@@ -575,20 +587,20 @@ class SplitVAE(nn.Module):
 
             elif n_tiles_log <= 1:
                 h_split, w_split = (2, 1) if H >= W else (1, 2)
-                out = self.encoder.forward_2(x, h_split, w_split, offset_flag=exact)
+                out = self.encoder.forward_2(x, h_split, w_split, offset_flag=overlap)
 
             elif n_tiles_log <= 2:
                 if H >= W:
-                    out = self.encoder.forward_4(x, offset_flag=exact)
+                    out = self.encoder.forward_4(x, offset_flag=overlap)
                 else:
-                    out = self.encoder.forward_4w(x, offset_flag=exact)
+                    out = self.encoder.forward_4w(x, offset_flag=overlap)
 
             else:
                 raise NotImplementedError("forward_8 is not implemented yet")
             
             return out
 
-    def _encode_spatial_halves(self, x: Tensor, exact: bool) -> Tensor:
+    def _encode_spatial_halves(self, x: Tensor, exact: Optional[bool]) -> Tensor:
         """Cut the long side and encode each half with the existing 1/2/4-tile paths.
 
         There is no 8-tile kernel. The halo is real pixels from the other half,
@@ -600,7 +612,7 @@ class SplitVAE(nn.Module):
         along_height = height >= width
         length = height if along_height else width
         mid = (length // 2) // spatial * spatial
-        halo = _encoder_halo(downs) if exact else 0
+        halo = _OUTER_HALO if exact is None else (_encoder_halo(downs) if exact else 0)
         # Both recursive calls must shrink, even when the frame count alone
         # forces a split. Never shorten the context silently in exact mode.
         if min(mid, length - mid) <= halo:

@@ -77,6 +77,9 @@ for exact timings and peak memory use.
 
 - `split_eager` and `split` tile the decoder themselves, so they force `decode_spatial_splits` to 1 and ignore
   `decode_segment_frames`.
+- When a clip needs more than four encoder tiles, `split_eager` and `split` keep 32 input pixels on
+  each side of a recursive cut. This limits repeated work but can change latents near the seam.
+  For full context in low-level comparisons, call `SplitVAE.encode(x, exact=True)` (224 pixels per side at stride 16).
 - `eager` and `torch` decode a tile whole, so their peak follows the tile size. `decode_spatial_splits: 2` roughly
   halves the decoder peak, at the cost of speed.
 - The `kandy-sr` CLI precompiles the KVAE decode before the run for `split`, `torch` and `magi`. With `split_eager`
