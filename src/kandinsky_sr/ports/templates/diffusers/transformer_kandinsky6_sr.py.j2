@@ -145,7 +145,7 @@ class Kandinsky6SRAttentionProcessor(Kandinsky6AttnProcessor):
     "kandinsky_sr/core/components/model/nn.py",
     exclude_names=["flash_attn_funcs"],
     exclude_methods={
-        "MultiheadSelfAttention": ["scaled_dot_product_attention", "attend_with_kv_cache"],
+        "MultiheadSelfAttention": ["_native_attention", "scaled_dot_product_attention", "attend_with_kv_cache"],
         "MultiheadCrossAttention": ["scaled_dot_product_attention"],
     },
     replacements={
@@ -179,10 +179,9 @@ class Kandinsky6SRAttentionProcessor(Kandinsky6AttnProcessor):
             "        self.set_processor(self._default_processor_cls())\n\n"
             "    def get_qkv(self, x: Tensor, cond: Tensor)"
         ),
-        "        if sparse_params is not None:\n"
-        "            out = self.attention_flex(query, key, value, sparse_params=sparse_params)\n"
-        "        else:\n"
-        "            out = self.scaled_dot_product_attention(query, key, value, cu_seqlens)\n": (
+        "from kandinsky_sr.core.components.model.nabla_cutedsl import attention_flex_cutedsl, sr_sequence_fits_cutedsl": "",
+        "        self.use_cutedsl = False\n": "",
+        "        out = self._native_attention(query, key, value, cu_seqlens, sparse_params)\n": (
             "        out = self.processor(\n"
             "            self, query, key, value, cu_seqlens, cu_seqlens, sparse_params=sparse_params\n"
             "        )\n"

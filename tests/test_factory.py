@@ -204,6 +204,20 @@ def test_cutedsl_only_installs_on_the_loaded_model(monkeypatch):
     assert seen["pipeline_kwargs"]["nabla_fallback_reason"] is None
 
 
+def test_dense_dit_can_load_without_dynamo(monkeypatch):
+    seen = _patch_loaders(monkeypatch, latent_upscaler=None)
+    monkeypatch.setattr(torch, "__version__", "2.11.0")
+    monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.fa4_installed", lambda: True)
+    monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.cutedsl_device_supported", lambda _: True)
+    monkeypatch.setattr(factory, "install_nabla_cutedsl", lambda _: None)
+    monkeypatch.setenv("TORCHDYNAMO_DISABLE", "1")
+    monkeypatch.setattr(torch._dynamo.config, "disable", True)
+    overrides = {"attention_params": {512: {"type": "flash"}}}
+    config = SRConfig(enabled=True, checkpoint_path="/bundle", dit_overrides=overrides)
+    assert factory.load_sr_pipeline(config, "cuda:0") == "pipeline"
+    assert seen["components_kwargs"]["dit_overrides"] == overrides
+
+
 def test_cutedsl_without_fa4_keeps_the_block64_nabla(monkeypatch):
     seen = _patch_loaders(monkeypatch, latent_upscaler=None)
     monkeypatch.setattr(torch, "__version__", "2.11.0")

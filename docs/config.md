@@ -35,8 +35,11 @@ standard implementation.
 
 Keep `torch.compile` enabled for sparse attention, including with `vae_backend: split_eager`.
 That setting controls KVAE compilation only. Eager FlexAttention can ignore the block
-lists that isolate tiles, so the pipeline stops if sparse attention runs uncompiled.
-Unset `TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python.
+lists that isolate tiles. The check runs when a sparse mask is used, so dense
+FlashAttention can still run with Dynamo disabled. For sparse attention, unset
+`TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python and
+keep the default Inductor backend. Forcing `eager` or `aot_eager` via
+`torch.compiler.set_stance` also disables the required sparse kernels.
 
 ## KVAE backends
 

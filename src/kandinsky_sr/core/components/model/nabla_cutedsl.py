@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
-import os
 from typing import Any
 
 import torch
@@ -355,13 +354,6 @@ def select_nabla_backend(requested: str, device: torch.device) -> tuple[str, str
         name = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
         reason = f"CuteDSL NABLA requires SM90, got {name}"
     else:
-        # TORCHDYNAMO_DISABLE can turn torch.compile into an identity
-        # decorator even when torch._dynamo.config.disable is false.
-        if torch._dynamo.config.disable or os.getenv("TORCHDYNAMO_DISABLE") == "1":
-            raise RuntimeError(
-                "CuteDSL NABLA requires torch.compile to isolate tiles. "
-                "Unset TORCHDYNAMO_DISABLE and TORCH_COMPILE_DISABLE before starting Python."
-            )
         return "cutedsl", None
     logger.info("{}. Using block-64 FlexAttention.", reason)
     return "flex", reason

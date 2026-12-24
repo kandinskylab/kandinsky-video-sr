@@ -134,15 +134,31 @@ def _ensure_nabla_compatible_flex_bwd_configs() -> None:
 _ensure_nabla_compatible_flex_bwd_configs()
 
 
+_NABLA_COMPILE_ERROR = "Block-sparse NABLA requires torch.compile with Inductor to isolate tiles"
+
+
+@torch.compile(mode="max-autotune-no-cudagraphs", dynamic=True)
 def _masked_flex_attention(*args: Any, **kwargs: Any) -> Tensor:
-    # Eager FlexAttention ignores full-block lists. Those lists carry the
-    # boundaries between independent tiles for both NABLA block sizes.
-    if not torch.compiler.is_compiling() and kwargs.get("block_mask") is not None:
-        raise RuntimeError("Block-sparse NABLA requires torch.compile to isolate tiles")
+    # Also catch disabled compilation and Dynamo falling back to eager.
+    if not torch.compiler.is_compiling():
+        raise RuntimeError(_NABLA_COMPILE_ERROR)
     return flex_attention(*args, **kwargs)
 
 
-flex = torch.compile(_masked_flex_attention, mode="max-autotune-no-cudagraphs", dynamic=True)
+def flex(
+    query: Tensor, key: Tensor, value: Tensor, score_mod: Any = None, block_mask: Any = None, *args: Any, **kwargs: Any
+) -> Tensor:
+    """Require a kernel that honors the full-block lists separating packed tiles."""
+    if block_mask is None:
+        return flex_attention(query, key, value, score_mod, block_mask, *args, **kwargs)
+    # Dynamo can trace an eager backend. Reject it before tracing so an
+    # exception cannot make Dynamo skip this frame on subsequent normal calls.
+    # PyTorch exposes no public getter for set_stance.
+    stance = torch._dynamo.eval_frame._stance
+    if stance.backend not in (None, "inductor") or stance.stance == "aot_eager_then_compile":
+        raise RuntimeError(_NABLA_COMPILE_ERROR)
+    return _masked_flex_attention(query, key, value, score_mod, block_mask, *args, **kwargs)
+
 
 # Without FA3 the only varlen entry points available are FA2's
 # ``flash_attn_varlen_*_func``, whose C++ binding declares ``max_seqlen_q``/
@@ -933,6 +949,27 @@ class MultiheadSelfAttention(nn.Module):
             return out, sparsity
         return out
 
+    def _native_attention(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        cu_seqlens: Tensor,
+        sparse_params: dict[str, Any] | None,
+    ) -> Tensor:
+        """Dispatch native attention. Diffusers delegates this call to its processor."""
+        if (
+            self.use_cutedsl
+            and sparse_params is not None
+            and sparse_params["attention_type"] == "nabla"
+            and sparse_params.get("method") == "topcdf"
+            and sr_sequence_fits_cutedsl(*sparse_params["visual_shape"])
+        ):
+            return attention_flex_cutedsl(self, query, key, value, sparse_params)
+        if sparse_params is not None:
+            return self.attention_flex(query, key, value, sparse_params=sparse_params)
+        return self.scaled_dot_product_attention(query, key, value, cu_seqlens)
+
     def forward(
         self,
         x: Tensor,
@@ -956,19 +993,7 @@ class MultiheadSelfAttention(nn.Module):
         query = apply_rotary(query, rope).type_as(query)
         key = apply_rotary(key, rope).type_as(key)
 
-        if (
-            self.use_cutedsl
-            and sparse_params is not None
-            and sparse_params["attention_type"] == "nabla"
-            and sparse_params.get("method") == "topcdf"
-            and sr_sequence_fits_cutedsl(*sparse_params["visual_shape"])
-        ):
-            out = attention_flex_cutedsl(self, query, key, value, sparse_params)
-        elif sparse_params is not None:
-            out = self.attention_flex(query, key, value, sparse_params=sparse_params)
-        else:
-            out = self.scaled_dot_product_attention(query, key, value, cu_seqlens)
-
+        out = self._native_attention(query, key, value, cu_seqlens, sparse_params)
         return self.out_layer(out)
 
     def reset_parameters(self) -> None:

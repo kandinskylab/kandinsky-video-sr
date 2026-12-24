@@ -159,30 +159,42 @@ def test_flash_attn_4_distribution_and_module_enable_cutedsl(monkeypatch: pytest
     assert nabla_cutedsl.fa4_installed()
 
 
-def test_cutedsl_requires_compiled_flex(monkeypatch) -> None:
-    monkeypatch.setattr(torch, "__version__", "2.11.0")
-    monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: True)
-    monkeypatch.setattr(nabla_cutedsl, "cutedsl_device_supported", lambda _: True)
-    monkeypatch.setattr(torch._dynamo.config, "disable", True)
-    with pytest.raises(RuntimeError, match="requires torch.compile"):
-        nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA)
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+@pytest.mark.parametrize("block_size", [64, 128])
+def test_forced_math_backend_cannot_mix_tiles(backend: str, block_size: int) -> None:
+    from kandinsky_sr.core.components.model.nn import flex  # noqa: PLC0415
+    from kandinsky_sr.core.components.model.utils import nablaT_v2_doc  # noqa: PLC0415
+
+    q = torch.zeros(1, 1, 256, 64)
+    v = torch.zeros_like(q)
+    v[:, :, 128:] = 1
+    seq = torch.tensor([0, 1, 2], dtype=torch.int32)
+    with torch.compiler.set_stance(force_backend=backend), torch.no_grad():
+        if block_size == ATTN_BLOCK:
+            mask = sr_nabla_block_mask(q, q, (2, 8, 16), seqlens=seq)
+            options = CUTEDSL_KERNEL
+        else:
+            mask = nablaT_v2_doc(q, q, seq, 2, 1, 2)
+            options = {"BLOCK_M": 64, "BLOCK_N": 64}
+        with pytest.raises(RuntimeError, match="requires torch.compile"):
+            flex(q, q, v, block_mask=mask, kernel_options=options)
+        with pytest.raises(RuntimeError, match="requires torch.compile"):
+            flex(q, q, v, None, mask)
 
 
-def test_dynamo_disabled_before_import_cannot_mix_tiles():
+@pytest.mark.parametrize("flag", ["TORCHDYNAMO_DISABLE", "TORCH_COMPILE_DISABLE"])
+def test_dynamo_disabled_before_import_cannot_mix_tiles(flag: str) -> None:
     script = """
 import torch
 from kandinsky_sr.core.components.model.nn import flex
 from kandinsky_sr.core.components.model import nabla_cutedsl as n
-torch.__version__ = "2.11.0"
-n.fa4_installed = lambda: True
-n.cutedsl_device_supported = lambda _: True
 
 q = torch.zeros(1, 1, 256, 64)
 v = torch.zeros_like(q)
 v[:, :, 128:] = 1
 mask = n.block_mask_from_dense(torch.eye(2, dtype=torch.bool).view(1, 1, 2, 2))
 for call in (
-    lambda: n.resolve_nabla_backend("cutedsl", torch.device("cuda")),
+    lambda: flex(q, q, v, None, mask),
     lambda: flex(q, q, v, block_mask=mask, kernel_options=n.CUTEDSL_KERNEL),
     lambda: flex(q, q, v, block_mask=mask),
 ):
@@ -195,7 +207,7 @@ for call in (
 """
     subprocess.run(
         [sys.executable, "-c", script],
-        env={**os.environ, "TORCHDYNAMO_DISABLE": "1", "CUDA_VISIBLE_DEVICES": ""},
+        env={**os.environ, flag: "1", "CUDA_VISIBLE_DEVICES": ""},
         check=True,
     )
 
