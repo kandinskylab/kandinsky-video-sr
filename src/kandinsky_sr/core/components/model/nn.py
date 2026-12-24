@@ -145,6 +145,10 @@ def _masked_flex_attention(*args: Any, **kwargs: Any) -> Tensor:
     return flex_attention(*args, **kwargs)
 
 
+# A caller's torch.compile(backend="eager") would inline the nested
+# compiled function and silently ignore full blocks. Break the outer graph
+# here but let _masked_flex_attention compile with its own Inductor backend.
+@torch.compiler.disable(recursive=False)
 def flex(
     query: Tensor, key: Tensor, value: Tensor, score_mod: Any = None, block_mask: Any = None, *args: Any, **kwargs: Any
 ) -> Tensor:

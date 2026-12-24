@@ -332,3 +332,66 @@ def test_flash_backend_honors_the_block_mask() -> None:
     scores = (query.float() @ key.float().transpose(-1, -2)) * dim**-0.5
     expected = scores.masked_fill(~token_mask, float("-inf")).softmax(-1) @ value.float()
     assert (out.float() - expected).abs().max() < _FLASH_MAX_ERROR
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_outer_compile_leaves_masked_kernel_outside_its_graph(monkeypatch, backend):
+    from kandinsky_sr.core.components.model import nn  # noqa: PLC0415
+
+    # CPU Inductor cannot run FlexAttention on every platform. A recording
+    # backend tells us whether the inner kernel kept its own compiler.
+    compiled = []
+
+    def record(graph, example_inputs):
+        compiled.append(graph)
+        return graph.forward
+
+    @torch.compile(backend=record)
+    def probe(q, k, v, *args, **kwargs):
+        return v.clone()
+
+    monkeypatch.setattr(nn, "_masked_flex_attention", probe)
+    mask = block_mask_from_dense(torch.eye(2, dtype=torch.bool).view(1, 1, 2, 2))
+
+    def outer(x):
+        return nn.flex(x, x, x, block_mask=mask)
+
+    x = torch.zeros(1, 1, 256, 64)
+    torch.testing.assert_close(torch.compile(outer, backend=backend)(x), x)
+    assert compiled
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA FlexAttention")
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+@pytest.mark.parametrize("nabla", ["flex", "cutedsl"])
+@torch.no_grad()
+def test_outer_compile_keeps_packed_tiles_isolated(backend, nabla):
+    from kandinsky_sr.core.components.model.nn import MultiheadSelfAttention  # noqa: PLC0415
+
+    if nabla == "cutedsl" and nabla_cutedsl.resolve_nabla_backend(nabla, _CUDA) != nabla:
+        pytest.skip("needs SM90, PyTorch 2.11+ and flash-attn-4")
+    layer = MultiheadSelfAttention(64, 64).to(device=_CUDA, dtype=torch.bfloat16).eval()
+    for proj in (layer.to_query, layer.to_key, layer.to_value, layer.out_layer):
+        proj.weight.zero_()
+        proj.bias.zero_()
+    torch.nn.init.eye_(layer.to_value.weight)
+    torch.nn.init.eye_(layer.out_layer.weight)
+    if nabla == "cutedsl":
+        install_nabla_cutedsl(layer)
+    seq = torch.tensor([0, 1, 2], device=_CUDA, dtype=torch.int32)
+    params = {
+        "attention_type": "nabla",
+        "method": "topcdf",
+        "visual_shape": (2, 8, 16),
+        "visual_seqlens": seq,
+        "wT": 11,
+        "wH": 7,
+        "wW": 7,
+        "P": 0.8,
+        "add_sta": True,
+    }
+    x = torch.zeros(256, 64, device=_CUDA, dtype=torch.bfloat16)
+    x[128:] = 1
+    run = torch.compile(layer, backend=backend)
+    out = run(x, torch.eye(2, device=_CUDA), seq, params)
+    torch.testing.assert_close(out, x)

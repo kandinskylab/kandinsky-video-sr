@@ -41,6 +41,10 @@ FlashAttention can still run with Dynamo disabled. For sparse attention, unset
 keep the default Inductor backend. Forcing `eager` or `aot_eager` via
 `torch.compiler.set_stance` also disables the required sparse kernels.
 
+If an embedding application wraps the DiT in `torch.compile`, allow graph breaks
+(the default). Sparse attention runs in its own Inductor graph so that even an
+outer `backend="eager"` or `backend="aot_eager"` preserves tile boundaries.
+
 ## KVAE backends
 
 `vae_backend` picks two things at once: whether the KVAE decodes a tile in pieces or whole, and whether its kernels
