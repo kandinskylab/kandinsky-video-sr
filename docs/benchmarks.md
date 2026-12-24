@@ -8,7 +8,8 @@ and the [GGUF bundle](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-
 - **First run** is what a single clip costs: model load plus the first call, which compiles. Every run started
   with empty inductor and triton caches.
 - **Next runs** is one more call in the same process, after the compilation.
-- **Peak VRAM** is the peak PyTorch allocation during a call.
+- **Peak VRAM** for `kandy-sr` is the peak PyTorch allocation during the second call, after warmup.
+  This excludes the compilation peak and unused memory reserved by PyTorch.
 - **Weights on GPU** is the memory the models hold between calls. For Diffusers it is the bytes of the models'
   parameters and buffers. For `kandy-sr` it is the PyTorch allocation after the warmup call, which also covers
   the few tensors the pipeline keeps on the GPU between calls.
@@ -59,6 +60,26 @@ batch as the `kandy-sr` rows above:
 
 Each next run takes about 2.4 times as long as with `split_eager`, and the peak is 14 GiB higher, so `eager` is only
 a reference for debugging the tiled KVAE.
+
+### MagiCompiler KVAE
+
+We compared MagiCompiler 1.1.0 with `split_eager` in a separate run using the same 121-frame clip,
+BF16 VSR 2.0 weights and CuteDSL attention. Each scale ran on a different node, with one H100 80 GB
+per backend on that node. Each process started with empty Inductor, Triton and MagiCompiler caches.
+
+| KVAE | First run ×2 / ×4 | Next run ×2 / ×4 | Peak allocated ×2 / ×4 | Peak reserved ×2 / ×4 |
+|---|---:|---:|---:|---:|
+| `split_eager` | 136.2 / 203.7 s | 38.1 / 127.6 s | 25.79 / 25.79 GiB | 44.13 / 44.13 GiB |
+| `magi` | 228.9 / 301.4 s | 37.6 / 126.2 s | 48.18 / 48.18 GiB | 72.65 / 72.65 GiB |
+
+The first run includes model loading and compilation. We measured both memory peaks on the second
+call. Reserved memory includes unused space in the PyTorch allocator, so the allocated peak alone
+understates how much GPU memory the process can hold.
+
+Compared with `split_eager`, `magi` added 93–98 s to the first run and used 22.39 GiB more peak
+allocated memory. The second calls differed by 0.5 s at ×2 and 1.4 s at ×4. One repeat per setting
+is insufficient to establish a speed advantage. Comparing the 121 output frames before video encoding
+gave 50.5 dB PSNR at ×2 and 51.1 dB at ×4 between the two backends.
 
 ## Reading the table
 
@@ -113,7 +134,7 @@ change the upscaler outputs at all: they are bit-identical.
 ## Setup
 
 PyTorch 2.11.0+cu128, flash-attn-4 4.0.0b39, Diffusers 0.42.0, NVIDIA driver 570.133.20, 2 sampling steps, seed 42.
-All runs used one node, and at most four of them shared its 128 cores, so each compile got a full share of the CPU.
+The main results table uses one node with 128 CPU cores and at most four concurrent runs.
 The `kandy-sr` rows come from a later batch than the Diffusers rows. The `flex` runs of that batch reproduce the
 earlier `kandy-sr` `flex` measurements within 3% for the next runs, so the two batches compare. Another node of
 the same type ran the compiled `kandy-sr` KVAE about 3 s slower at x2, so differences of a few seconds are within

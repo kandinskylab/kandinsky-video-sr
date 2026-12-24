@@ -10,7 +10,7 @@ Schema: [`SRConfig`](../src/kandinsky_sr/pipeline/config.py). The same section w
 | `resolution_scale` | `2.25` | Total upscale factor: `2`, `4`, or `2.25` (x1.125 pixel pre-upscale + x2 tiling). |
 | `num_steps` | `5` | Denoising grid points per tile (N points = N−1 steps). Ignored by π-Flow-distilled checkpoints (they run at the trained nfe). |
 | `vae_backend` | `split_eager` | How the KVAE runs: `split_eager`, `split`, `eager`, `torch` or `magi`. See [KVAE backends](#kvae-backends) below. |
-| `nabla` | `cutedsl` | Sparse self-attention. `cutedsl` mean-pools each 8×16 tile, takes top-cdf and runs FlexAttention CuteDSL at block 128; it is 12–15% faster than `flex` on H100. It needs PyTorch 2.11 or later, flash-attn-4 (the `flash4` extra) and an SM90 GPU (H100, H200); otherwise the load stays on `flex`, the block-64 NABLA that Diffusers runs. The two select different blocks, so their outputs differ slightly; see [benchmarks.md](benchmarks.md#attention-cutedsl-and-flex). |
+| `nabla` | `cutedsl` | DiT sparse self-attention. See [NABLA backend selection](#nabla-backend-selection) for requirements and fallback behavior. |
 | `device` | `cuda:0` | CUDA device the pipeline runs on; `--device` overrides. |
 | `seed` | `42` | Noise seed (per-tile-chunk deterministic). |
 | `tiles_batch_size` | `1` | Tiles per DiT call; larger = better GPU utilisation, more peak memory. |
@@ -27,19 +27,32 @@ Schema: [`SRConfig`](../src/kandinsky_sr/pipeline/config.py). The same section w
 
 ## NABLA backend selection
 
-Each pipeline selects its own backend. After calling `load_sr_pipeline`, check
-`pipe.nabla_backend` and `pipe.nabla_fallback_reason` when recording benchmarks.
-The latter is `None` if the requested backend was selected. CuteDSL accelerates
-top-CDF NABLA on compatible 128-token grids. Other attention patterns keep their
-standard implementation.
+Set `sr.nabla` in YAML or pass `--nabla` to `kandy-sr from-video`. Both options use PyTorch FlexAttention.
 
-Keep `torch.compile` enabled for sparse attention, including with `vae_backend: split_eager`.
-That setting controls KVAE compilation only. Eager FlexAttention can ignore the block
-lists that isolate tiles. The check runs when a sparse mask is used, so dense
-FlashAttention can still run with Dynamo disabled. For sparse attention, unset
-`TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python and
-keep the default Inductor backend. Forcing `eager` or `aot_eager` via
-`torch.compiler.set_stance` also disables the required sparse kernels.
+| YAML | CLI | Tokens per block | When to use it |
+|---|---|---|---|
+| `nabla: cutedsl` (default) | `--nabla cutedsl` | 128 (8×16) | Recommended on H100/H200 (SM90) with PyTorch ≥ 2.11 and [FlashAttention-4](../README.md#install). |
+| `nabla: flex` | `--nabla flex` | 64 (8×8) | Use on other GPUs or to match the block size used by Diffusers. No FlashAttention-4 required. |
+
+If any CuteDSL requirement is missing, the pipeline automatically selects `flex` at load time.
+To check the selection in Python, inspect `pipe.nabla_backend` and `pipe.nabla_fallback_reason`
+after `load_sr_pipeline`. The reason is `None` when the requested backend was selected.
+
+CuteDSL accelerates top-CDF NABLA on compatible 128-token grids. Other attention patterns keep their
+standard implementation. In [H100 benchmarks](benchmarks.md#attention-cutedsl-and-flex), repeat runs
+took 12–15% less time with `cutedsl` at the same peak VRAM. The two backends select different
+sparse blocks, so their outputs can differ slightly.
+
+### Sparse attention compilation
+
+The DiT automatically compiles sparse NABLA attention with TorchInductor. The CLI needs no extra flags.
+Without compilation, FlexAttention can ignore the block mask that keeps tiles independent.
+The pipeline stops with an error if it cannot run the compiled sparse kernel. Dense FlashAttention
+can still run with compilation disabled.
+
+If you see `Block-sparse NABLA requires torch.compile with Inductor to isolate tiles`, unset
+`TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python. Keep the default
+Inductor backend and avoid forcing `eager` or `aot_eager` via `torch.compiler.set_stance`.
 
 If an embedding application wraps the DiT in `torch.compile`, allow graph breaks
 (the default). Sparse attention runs in its own Inductor graph so that even an
@@ -47,17 +60,20 @@ outer `backend="eager"` or `backend="aot_eager"` preserves tile boundaries.
 
 ## KVAE backends
 
-`vae_backend` picks two things at once: whether the KVAE decodes a tile in pieces or whole, and whether its kernels
-are compiled. Compilation makes every clip after the first faster, but the first call of each tile shape compiles
-for minutes. Measured times for each backend are in [benchmarks.md](benchmarks.md).
+`vae_backend` controls how the KVAE decodes each tile and whether it compiles the decoder.
+Start with `split_eager` for a few clips. For repeated calls at the same resolution, `split` can
+recover its compilation cost.
+
+The table compares each backend with `split_eager`. See [H100 benchmarks](benchmarks.md#results)
+for exact timings and peak memory use.
 
 | Value | Decodes a tile | Compiled | First run | Next runs | Peak VRAM | Use it for |
 |---|---|---|---|---|---|---|
-| `split_eager` (default) | in pieces | no | short | fast | lowest, same at x2 and x4 | one or a few clips per process |
+| `split_eager` (default) | in pieces | no | short | fast | low, same at x2 and x4 | one or a few clips per process |
 | `split` | in pieces | `torch.compile` | about 2 min longer | 2–3 s faster per clip at x2, 7–10 s at x4 | lowest, same at x2 and x4 | many clips in one process |
 | `eager` | whole | no | short | about 2.4 times slower ([measured](benchmarks.md#whole-tile-eager-kvae) with GGUF) | high, grows with the tile | debugging and reference runs |
 | `torch` | whole | `torch.compile` per block | long | close to `split_eager` | high, grows with the tile | `decode_spatial_splits` or `decode_segment_frames` |
-| `magi` | whole | MagiCompiler static graphs | not measured | not measured | not measured | setups with MagiCompiler installed (`magi` extra) |
+| [`magi`](benchmarks.md#magicompiler-kvae) | whole | MagiCompiler static graphs | about 1.5 min longer | close to `split_eager` | nearly double at both scales | existing MagiCompiler setups with ample VRAM |
 
 - `split_eager` and `split` tile the decoder themselves, so they force `decode_spatial_splits` to 1 and ignore
   `decode_segment_frames`.
