@@ -9,6 +9,7 @@ import torch
 from loguru import logger
 
 from kandinsky_sr import constants as sr_constants
+from kandinsky_sr.core.components.model.nabla_cutedsl import install_nabla_cutedsl, select_nabla_backend
 from kandinsky_sr.core.utils.offload import NoOpOffload, OffloadHandle
 from kandinsky_sr.pipeline.components import load_sr_components, resolve_cuda_device
 from kandinsky_sr.pipeline.config import SPLIT_VAE_BACKENDS, SRConfig, load_sr_config_yaml
@@ -59,14 +60,7 @@ def load_sr_pipeline(  # noqa: PLR0913
     strategy = sr_offload.strategy
     if strategy == "block" and sr_cfg.vae_backend == "magi":
         raise ValueError("SR block offload requires vae_backend='torch'; Magi graphs retain CUDA weight storage")
-    if sr_cfg.nabla == "cutedsl":
-        from kandinsky_sr.core.components.model.nabla_cutedsl import (  # noqa: PLC0415
-            install_nabla_cutedsl,
-            resolve_nabla_backend,
-        )
-
-        if resolve_nabla_backend(sr_cfg.nabla, torch.device(device)) == "cutedsl":
-            install_nabla_cutedsl()
+    backend, fallback_reason = select_nabla_backend(sr_cfg.nabla, torch.device(device))
     # Registering after a CUDA load is too late: the combined weights alone
     # exceed 16 GB. Cold LU bank entries must inherit CPU storage as well.
     compute_device = torch.device(device)
@@ -83,6 +77,9 @@ def load_sr_pipeline(  # noqa: PLR0913
         instruct_type_override=sr_cfg.instruct_type_override,
         lu_load_scales=sr_cfg.lu_load_scales,
     )
+
+    if backend == "cutedsl":
+        install_nabla_cutedsl(components.dit)
 
     decode_spatial_splits = sr_cfg.decode_spatial_splits
     if sr_cfg.vae_backend in SPLIT_VAE_BACKENDS:
@@ -126,6 +123,8 @@ def load_sr_pipeline(  # noqa: PLR0913
         mode=sr_cfg.mode,
         vae_backend=sr_cfg.vae_backend,
         offload=sr_offload,
+        nabla_backend=backend,
+        nabla_fallback_reason=fallback_reason,
     )
 
 

@@ -64,8 +64,7 @@ def _patch_loaders(monkeypatch: pytest.MonkeyPatch, *, latent_upscaler: object |
     # The factory binds both names at import time, so patch them where they are used.
     monkeypatch.setattr(factory, "load_sr_components", fake_load_components)
     monkeypatch.setattr(factory, "Kandinsky6SRPipeline", fake_pipeline)
-    # Configs that pick nabla: cutedsl must not replace MultiheadSelfAttention
-    # on this machine, so hide flash-attn-4.
+    # Keep the loader tests independent of the installed attention packages.
     monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.fa4_installed", lambda: False)
     monkeypatch.setattr(warmup_module, "compile_vae_decode", fake_compile)
     monkeypatch.setattr(
@@ -192,38 +191,39 @@ def test_split_backend_forces_a_single_spatial_split(monkeypatch, vae_backend):
     assert seen["components"].vae.decode_segment_frames == 0
 
 
-def test_cutedsl_nabla_is_installed_before_load(monkeypatch):
+def test_cutedsl_only_installs_on_the_loaded_model(monkeypatch):
     seen = _patch_loaders(monkeypatch, latent_upscaler=None)
-    calls: list[str] = []
-
-    def fake_install() -> None:
-        calls.append("install")
-
-    def fake_load_components(**kwargs):
-        calls.append("load")
-        seen["components_kwargs"] = kwargs
-        return seen["components"]
-
-    monkeypatch.setattr(factory, "load_sr_components", fake_load_components)
+    calls = []
+    monkeypatch.setattr(torch, "__version__", "2.11.0")
     monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.fa4_installed", lambda: True)
     monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.cutedsl_device_supported", lambda _: True)
-    monkeypatch.setattr(
-        "kandinsky_sr.core.components.model.nabla_cutedsl.install_nabla_cutedsl",
-        fake_install,
-    )
+    monkeypatch.setattr(factory, "install_nabla_cutedsl", calls.append)
     factory.load_sr_pipeline(SRConfig(enabled=True, checkpoint_path="/bundle", nabla="cutedsl"), "cpu")
-    assert calls == ["install", "load"]
+    assert calls == [seen["components"].dit]
+    assert seen["pipeline_kwargs"]["nabla_backend"] == "cutedsl"
+    assert seen["pipeline_kwargs"]["nabla_fallback_reason"] is None
+
+
+def test_dense_dit_can_load_without_dynamo(monkeypatch):
+    seen = _patch_loaders(monkeypatch, latent_upscaler=None)
+    monkeypatch.setattr(torch, "__version__", "2.11.0")
+    monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.fa4_installed", lambda: True)
+    monkeypatch.setattr("kandinsky_sr.core.components.model.nabla_cutedsl.cutedsl_device_supported", lambda _: True)
+    monkeypatch.setattr(factory, "install_nabla_cutedsl", lambda _: None)
+    monkeypatch.setenv("TORCHDYNAMO_DISABLE", "1")
+    monkeypatch.setattr(torch._dynamo.config, "disable", True)
+    overrides = {"attention_params": {512: {"type": "flash"}}}
+    config = SRConfig(enabled=True, checkpoint_path="/bundle", dit_overrides=overrides)
+    assert factory.load_sr_pipeline(config, "cuda:0") == "pipeline"
+    assert seen["components_kwargs"]["dit_overrides"] == overrides
 
 
 def test_cutedsl_without_fa4_keeps_the_block64_nabla(monkeypatch):
     seen = _patch_loaders(monkeypatch, latent_upscaler=None)
-    calls: list[str] = []
-    monkeypatch.setattr(
-        "kandinsky_sr.core.components.model.nabla_cutedsl.install_nabla_cutedsl",
-        lambda: calls.append("install"),
-    )
+    monkeypatch.setattr(torch, "__version__", "2.11.0")
     factory.load_sr_pipeline(SRConfig(enabled=True, checkpoint_path="/bundle", nabla="cutedsl"), "cpu")
-    assert calls == []
+    assert seen["pipeline_kwargs"]["nabla_backend"] == "flex"
+    assert "flash-attn-4" in seen["pipeline_kwargs"]["nabla_fallback_reason"]
     assert seen["components_kwargs"]["vae_backend"] == "split_eager"
 
 

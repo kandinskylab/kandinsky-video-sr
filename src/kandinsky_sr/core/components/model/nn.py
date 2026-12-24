@@ -21,6 +21,7 @@ except ImportError:
 
 from kandinsky_sr.core.components.model.kv_cache import assemble_cached_attention_inputs
 from kandinsky_sr.core.components.model.logger import ModelLogger
+from kandinsky_sr.core.components.model.nabla_cutedsl import attention_flex_cutedsl, sr_sequence_fits_cutedsl
 from kandinsky_sr.core.components.model.utils import (
     FRACTAL_BLOCK_SIZE,
     framewise_causal_dense,
@@ -58,7 +59,6 @@ def flash_attn_funcs() -> tuple[Any, Any]:
         )
         raise ImportError(msg) from exc
     return flash_attn_varlen_func, flash_attn_varlen_qkvpacked_func
-
 
 
 def _ensure_nabla_compatible_flex_bwd_configs() -> None:
@@ -132,7 +132,18 @@ def _ensure_nabla_compatible_flex_bwd_configs() -> None:
 
 _ensure_nabla_compatible_flex_bwd_configs()
 
-flex = torch.compile(flex_attention, mode="max-autotune-no-cudagraphs", dynamic=True)
+
+@torch.compile(mode="max-autotune-no-cudagraphs", dynamic=True)
+def flex(
+    query: Tensor, key: Tensor, value: Tensor, score_mod: Any = None, block_mask: Any = None, *args: Any, **kwargs: Any
+) -> Tensor:
+    """Run sparse attention in the caller's graph or compile it on its own."""
+    # The math fallback honors mask_mod but materializes quadratic scores.
+    # Avoid silently taking that path if compilation is disabled globally.
+    if block_mask is not None and not torch.compiler.is_compiling():
+        raise RuntimeError("Block-sparse NABLA requires torch.compile for sparse execution")
+    return flex_attention(query, key, value, score_mod, block_mask, *args, **kwargs)
+
 
 # Without FA3 the only varlen entry points available are FA2's
 # ``flash_attn_varlen_*_func``, whose C++ binding declares ``max_seqlen_q``/
@@ -655,6 +666,7 @@ class MultiheadSelfAttention(nn.Module):
         if num_channels % head_dim != 0:
             msg = "num_channels must be divisible by head_dim"
             raise ValueError(msg)
+        self.use_cutedsl = False
         self.num_heads = num_channels // head_dim
 
         self.to_query = nn.Linear(num_channels, num_channels, bias=True)
@@ -922,6 +934,27 @@ class MultiheadSelfAttention(nn.Module):
             return out, sparsity
         return out
 
+    def _native_attention(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        cu_seqlens: Tensor,
+        sparse_params: dict[str, Any] | None,
+    ) -> Tensor:
+        """Dispatch native attention. Diffusers delegates this call to its processor."""
+        if (
+            self.use_cutedsl
+            and sparse_params is not None
+            and sparse_params["attention_type"] == "nabla"
+            and sparse_params.get("method") == "topcdf"
+            and sr_sequence_fits_cutedsl(*sparse_params["visual_shape"])
+        ):
+            return attention_flex_cutedsl(self, query, key, value, sparse_params)
+        if sparse_params is not None:
+            return self.attention_flex(query, key, value, sparse_params=sparse_params)
+        return self.scaled_dot_product_attention(query, key, value, cu_seqlens)
+
     def forward(
         self,
         x: Tensor,
@@ -945,11 +978,7 @@ class MultiheadSelfAttention(nn.Module):
         query = apply_rotary(query, rope).type_as(query)
         key = apply_rotary(key, rope).type_as(key)
 
-        if sparse_params is not None:
-            out = self.attention_flex(query, key, value, sparse_params=sparse_params)
-        else:
-            out = self.scaled_dot_product_attention(query, key, value, cu_seqlens)
-
+        out = self._native_attention(query, key, value, cu_seqlens, sparse_params)
         return self.out_layer(out)
 
     def reset_parameters(self) -> None:

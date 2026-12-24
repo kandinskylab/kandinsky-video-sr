@@ -557,7 +557,12 @@ class Kandinsky6SRPipeline:
         mode: Literal["pixel", "latent"] = "pixel",
         vae_backend: VaeBackend = "torch",
         offload: OffloadHandle | None = None,
+        *,
+        nabla_backend: str = "flex",
+        nabla_fallback_reason: str | None = None,
     ) -> None:
+        self.nabla_backend = nabla_backend
+        self.nabla_fallback_reason = nabla_fallback_reason
         self.dit = dit
         self.vae = vae
         self.latent_upscaler = latent_upscaler

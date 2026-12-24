@@ -332,10 +332,7 @@ def nablaT_v2_doc(
         mask = torch.logical_or(mask, sta)
     mask = torch.logical_and(mask, doc)
 
-    # BlockMask creation
-    kv_nb = mask.sum(-1).to(torch.int32)
-    kv_inds = mask.argsort(dim=-1, descending=True).to(torch.int32)
-    return BlockMask.from_kv_blocks(torch.zeros_like(kv_nb), kv_inds, kv_nb, kv_inds, BLOCK_SIZE=64, mask_mod=None)
+    return block_mask_from_bool(mask)
 
 
 def block_mask_from_bool(mask: Tensor) -> BlockMask:
@@ -346,11 +343,17 @@ def block_mask_from_bool(mask: Tensor) -> BlockMask:
             ``True`` at ``(..., i, j)`` lets query block ``i`` attend key block ``j``.
 
     Returns:
-        Sparse ``BlockMask`` with block size 64 and no intra-block ``mask_mod``.
+        Sparse ``BlockMask`` with block size 64.
     """
+
+    # Eager and AOT eager use only mask_mod, even for full blocks. Keep
+    # broadcast dimensions for causal masks shared across batches or heads.
+    def allowed(b: Tensor, h: Tensor, q: Tensor, k: Tensor) -> Tensor:
+        return mask[b % mask.shape[0], h % mask.shape[1], q // 64, k // 64]
+
     kv_nb = mask.sum(-1).to(torch.int32)
     kv_inds = mask.argsort(dim=-1, descending=True).to(torch.int32)
-    return BlockMask.from_kv_blocks(torch.zeros_like(kv_nb), kv_inds, kv_nb, kv_inds, BLOCK_SIZE=64, mask_mod=None)
+    return BlockMask.from_kv_blocks(torch.zeros_like(kv_nb), kv_inds, kv_nb, kv_inds, BLOCK_SIZE=64, mask_mod=allowed)
 
 
 def build_framewise_causal_block_doc(

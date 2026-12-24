@@ -10,7 +10,7 @@ Schema: [`SRConfig`](../src/kandinsky_sr/pipeline/config.py). The same section w
 | `resolution_scale` | `2.25` | Total upscale factor: `2`, `4`, or `2.25` (x1.125 pixel pre-upscale + x2 tiling). |
 | `num_steps` | `5` | Denoising grid points per tile (N points = N−1 steps). Ignored by π-Flow-distilled checkpoints (they run at the trained nfe). |
 | `vae_backend` | `split_eager` | How the KVAE runs: `split_eager`, `split`, `eager`, `torch` or `magi`. See [KVAE backends](#kvae-backends) below. |
-| `nabla` | `cutedsl` | Sparse self-attention. `cutedsl` mean-pools each 8×16 tile, takes top-cdf and runs FlexAttention CuteDSL at block 128; it is 12–15% faster than `flex` on H100. It needs flash-attn-4 (the `flash4` extra) and an SM90 GPU (H100, H200); otherwise the load stays on `flex`, the block-64 NABLA that Diffusers runs. The two select different blocks, so their outputs differ slightly; see [benchmarks.md](benchmarks.md#attention-cutedsl-and-flex). |
+| `nabla` | `cutedsl` | DiT sparse self-attention. See [NABLA backend selection](#nabla-backend-selection) for requirements and fallback behavior. |
 | `device` | `cuda:0` | CUDA device the pipeline runs on; `--device` overrides. |
 | `seed` | `42` | Noise seed (per-tile-chunk deterministic). |
 | `tiles_batch_size` | `1` | Tiles per DiT call; larger = better GPU utilisation, more peak memory. |
@@ -25,22 +25,58 @@ Schema: [`SRConfig`](../src/kandinsky_sr/pipeline/config.py). The same section w
 | `dit_overrides` | `null` | Extra `KEY: VALUE` attribute overrides applied to the loaded DiT via `setattr`. |
 | `enabled`, `mode`, `kvae_bridge`, `source_vae_path` | — | k6-embedded route only (`kandy generate` with SR); ignored by the standalone `kandy-sr` CLI. |
 
+## NABLA backend selection
+
+Set `sr.nabla` in YAML or pass `--nabla` to `kandy-sr from-video`. Both options use PyTorch FlexAttention.
+
+| YAML | CLI | Tokens per block | When to use it |
+|---|---|---|---|
+| `nabla: cutedsl` (default) | `--nabla cutedsl` | 128 (8×16) | Recommended on H100/H200 (SM90) with PyTorch ≥ 2.11 and [FlashAttention-4](../README.md#install). |
+| `nabla: flex` | `--nabla flex` | 64 (8×8) | Use on other GPUs or to match the block size used by Diffusers. No FlashAttention-4 required. |
+
+If any CuteDSL requirement is missing, the pipeline automatically selects `flex` at load time.
+To check the selection in Python, inspect `pipe.nabla_backend` and `pipe.nabla_fallback_reason`
+after `load_sr_pipeline`. The reason is `None` when the requested backend was selected.
+
+CuteDSL accelerates top-CDF NABLA on compatible 128-token grids. Other attention patterns keep their
+standard implementation. In [H100 benchmarks](benchmarks.md#attention-cutedsl-and-flex), repeat runs
+took 12–15% less time with `cutedsl` at the same peak VRAM. The two backends select different
+sparse blocks, so their outputs can differ slightly.
+
+### Sparse attention compilation
+
+The CLI automatically compiles sparse NABLA attention with TorchInductor, including
+when you use `split_eager` for the KVAE. If you see `Block-sparse NABLA requires torch.compile`,
+unset `TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python.
+
+If you compile the DiT yourself, keep the default Inductor backend for video inference.
+Each NABLA backend builds its token mask from the blocks it selected. This keeps
+packed tiles independent even when an outer `torch.compile` uses `eager` or `aot_eager`.
+Reserve those backends for small debugging inputs because they can materialize a full
+attention matrix and run out of memory.
+
 ## KVAE backends
 
-`vae_backend` picks two things at once: whether the KVAE decodes a tile in pieces or whole, and whether its kernels
-are compiled. Compilation makes every clip after the first faster, but the first call of each tile shape compiles
-for minutes. Measured times for each backend are in [benchmarks.md](benchmarks.md).
+`vae_backend` controls how the KVAE decodes each tile and whether it compiles the decoder.
+Start with `split_eager` for a few clips. For repeated calls at the same resolution, `split` can
+recover its compilation cost.
+
+The table compares each backend with `split_eager`. See [H100 benchmarks](benchmarks.md#results)
+for exact timings and peak memory use.
 
 | Value | Decodes a tile | Compiled | First run | Next runs | Peak VRAM | Use it for |
 |---|---|---|---|---|---|---|
-| `split_eager` (default) | in pieces | no | short | fast | lowest, same at x2 and x4 | one or a few clips per process |
+| `split_eager` (default) | in pieces | no | short | fast | low, same at x2 and x4 | one or a few clips per process |
 | `split` | in pieces | `torch.compile` | about 2 min longer | 2–3 s faster per clip at x2, 7–10 s at x4 | lowest, same at x2 and x4 | many clips in one process |
 | `eager` | whole | no | short | about 2.4 times slower ([measured](benchmarks.md#whole-tile-eager-kvae) with GGUF) | high, grows with the tile | debugging and reference runs |
 | `torch` | whole | `torch.compile` per block | long | close to `split_eager` | high, grows with the tile | `decode_spatial_splits` or `decode_segment_frames` |
-| `magi` | whole | MagiCompiler static graphs | not measured | not measured | not measured | setups with MagiCompiler installed (`magi` extra) |
+| [`magi`](benchmarks.md#magicompiler-kvae) | whole | MagiCompiler static graphs | about 1.5 min longer | close to `split_eager` | nearly double at both scales | existing MagiCompiler setups with ample VRAM |
 
 - `split_eager` and `split` tile the decoder themselves, so they force `decode_spatial_splits` to 1 and ignore
   `decode_segment_frames`.
+- When a clip needs more than four encoder tiles, `split_eager` and `split` keep 32 input pixels on
+  each side of a recursive cut. This limits repeated work but can change latents near the seam.
+  For full context in low-level comparisons, call `SplitVAE.encode(x, exact=True)` (224 pixels per side at stride 16).
 - `eager` and `torch` decode a tile whole, so their peak follows the tile size. `decode_spatial_splits: 2` roughly
   halves the decoder peak, at the cost of speed.
 - The `kandy-sr` CLI precompiles the KVAE decode before the run for `split`, `torch` and `magi`. With `split_eager`

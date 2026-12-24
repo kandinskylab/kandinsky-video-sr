@@ -6,8 +6,7 @@ all use that grid, so the reduced matmul is four times smaller than a 64-token
 pool. ``nabla_topcdf_sum`` keeps the slower path (softmax at 64, then a 2×2
 sum) as the reference for the attention-error test.
 
-``install_nabla_cutedsl`` points ``MultiheadSelfAttention.attention_flex`` at
-this path. The factory does that when ``sr.nabla`` is ``cutedsl``.
+The pipeline factory enables this path on the selected DiT instance.
 """
 
 from __future__ import annotations
@@ -211,26 +210,22 @@ def nabla_topcdf(  # noqa: PLR0913 — document lengths ride with the mask knobs
     return mask
 
 
-def keep_every_token(batch: Tensor, head: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
-    """Token mask that keeps everything, written so torch does not see it as the default noop.
-
-    FlexAttention ``BACKEND=FLASH`` (torch 2.11) passes the block lists to the kernel only when the
-    mask graph is not the default ``full`` op. With :func:`noop_mask` it silently runs dense attention.
-    Every kept block is full, so the kernel never evaluates this function.
-    """
-    return q_idx >= 0
-
-
 def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMask:
-    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask.
+    """Pack a boolean (batch, heads, queries, keys) block grid for FlexAttention.
 
-    Every kept block goes into the full-block lists and none into the partial ones. FLASH
-    needs full blocks to apply block sparsity, and the compiled kernels (FLASH and Triton)
-    then never evaluate the token mask. That mask keeps every token, so uncompiled
-    ``flex_attention`` and its math fallback read the mask as dense: run this block mask
-    only through the compiled ``flex`` of the SR DiT. The query-side lists only serve the
-    backward pass, so they are not built.
+    FLASH needs full blocks and a nontrivial mask_mod. Eager backends ignore
+    the block lists and evaluate mask_mod directly, so both must represent
+    the same grid. No token-sized mask is allocated here.
     """
+
+    # Under dynamic compilation FLASH cannot lower a captured symbolic
+    # block size. Use the module constant for the native 128-token kernel.
+    def allowed(b: Tensor, h: Tensor, q: Tensor, k: Tensor) -> Tensor:
+        return mask[b, h, q // ATTN_BLOCK, k // ATTN_BLOCK]
+
+    def allowed_custom(b: Tensor, h: Tensor, q: Tensor, k: Tensor) -> Tensor:
+        return mask[b, h, q // block_size, k // block_size]
+
     counts = mask.sum(dim=-1).to(torch.int32)
     columns = mask.shape[-1]
     index = torch.arange(columns, device=mask.device).view(1, 1, 1, columns).expand_as(mask)
@@ -242,7 +237,7 @@ def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMa
         counts,
         indices,
         BLOCK_SIZE=block_size,
-        mask_mod=keep_every_token,
+        mask_mod=allowed if block_size == ATTN_BLOCK else allowed_custom,
         compute_q_blocks=False,
     )
 
@@ -343,36 +338,33 @@ def cutedsl_device_supported(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == CUTEDSL_CAPABILITY_MAJOR
 
 
-def resolve_nabla_backend(requested: str, device: torch.device) -> str:
-    """Return ``cutedsl`` only with flash-attn-4 installed and an SM90 ``device``.
-
-    Otherwise the block-64 NABLA stays in place. Dense flash attention then
-    uses flash-attn 2, when that package is installed.
-    """
+def select_nabla_backend(requested: str, device: torch.device) -> tuple[str, str | None]:
+    """Resolve the backend for one pipeline and report why it fell back to Flex."""
     if requested != "cutedsl":
-        return requested
-    if not fa4_installed():
-        logger.info(
-            "SR NABLA CuteDSL needs flash-attn-4 (the flash4 extra; flash-attn 2 does not count). "
-            "It is not installed, so attention stays on the block-64 NABLA."
-        )
-        return "flex"
-    if not cutedsl_device_supported(device):
+        return requested, None
+    if tuple(map(int, torch.__version__.split(".")[:2])) < (2, 11):
+        reason = "CuteDSL NABLA requires PyTorch >= 2.11"
+    elif not fa4_installed():
+        reason = "CuteDSL NABLA requires flash-attn-4 (install the flash4 extra)"
+    elif not cutedsl_device_supported(device):
         name = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
-        logger.info("SR NABLA CuteDSL runs on SM90 GPUs only; {} stays on the block-64 NABLA.", name)
-        return "flex"
-    return "cutedsl"
+        reason = f"CuteDSL NABLA requires SM90, got {name}"
+    else:
+        return "cutedsl", None
+    logger.info("{}. Using block-64 FlexAttention.", reason)
+    return "flex", reason
 
 
-def install_nabla_cutedsl() -> None:
-    """Point SR self-attention at :func:`attention_flex_cutedsl`. Idempotent."""
-    if install_nabla_cutedsl.done:  # type: ignore[attr-defined]
-        return
+def resolve_nabla_backend(requested: str, device: torch.device) -> str:
+    """Return the usable backend for this device."""
+    return select_nabla_backend(requested, device)[0]
+
+
+def install_nabla_cutedsl(dit: torch.nn.Module) -> None:
+    """Enable block-128 NABLA only on this DiT's self-attention layers."""
     from kandinsky_sr.core.components.model.nn import MultiheadSelfAttention  # noqa: PLC0415
 
-    MultiheadSelfAttention.attention_flex = attention_flex_cutedsl  # type: ignore[method-assign]
-    install_nabla_cutedsl.done = True  # type: ignore[attr-defined]
+    for layer in dit.modules():
+        if isinstance(layer, MultiheadSelfAttention):
+            layer.use_cutedsl = True
     logger.info("SR NABLA: topcdf block 128 via FlexAttention BACKEND=FLASH")
-
-
-install_nabla_cutedsl.done = False  # type: ignore[attr-defined]

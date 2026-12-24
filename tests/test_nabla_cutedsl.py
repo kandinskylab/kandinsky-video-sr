@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
-from torch.nn.attention.flex_attention import noop_mask
 
 from kandinsky_sr.core.components.model import nabla_cutedsl
 from kandinsky_sr.core.components.model.nabla_cutedsl import (
@@ -23,6 +25,7 @@ from kandinsky_sr.core.components.model.nabla_cutedsl import (
     sr_sequence_fits_cutedsl,
     topcdf_mask,
 )
+from kandinsky_sr.core.components.model.utils import block_mask_from_bool
 
 _ODD_LATENT_FRAMES = (31, 61)
 _ATTN_REL_L2 = 0.05
@@ -156,7 +159,75 @@ def test_flash_attn_4_distribution_and_module_enable_cutedsl(monkeypatch: pytest
     assert nabla_cutedsl.fa4_installed()
 
 
+@pytest.fixture
+def isolated_compiler():
+    """Keep the forced math backends from exhausting the GPU kernel's Dynamo cache."""
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+@pytest.mark.usefixtures("isolated_compiler")
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+@pytest.mark.parametrize("block_size", [64, 128])
+def test_forced_math_backend_cannot_mix_tiles(backend: str, block_size: int) -> None:
+    from kandinsky_sr.core.components.model.nn import flex  # noqa: PLC0415
+    from kandinsky_sr.core.components.model.utils import nablaT_v2_doc  # noqa: PLC0415
+
+    q = torch.zeros(1, 1, 256, 64)
+    v = torch.zeros_like(q)
+    v[:, :, 128:] = 1
+    seq = torch.tensor([0, 1, 2], dtype=torch.int32)
+    with torch.compiler.set_stance(force_backend=backend), torch.no_grad():
+        if block_size == ATTN_BLOCK:
+            mask = sr_nabla_block_mask(q, q, (2, 8, 16), seqlens=seq)
+            options = CUTEDSL_KERNEL
+        else:
+            mask = nablaT_v2_doc(q, q, seq, 2, 1, 2)
+            options = {"BLOCK_M": 64, "BLOCK_N": 64}
+        torch.testing.assert_close(flex(q, q, v, block_mask=mask, kernel_options=options), v)
+        torch.testing.assert_close(flex(q, q, v, None, mask), v)
+
+
+@pytest.mark.parametrize("flag", ["TORCHDYNAMO_DISABLE", "TORCH_COMPILE_DISABLE"])
+def test_dynamo_disabled_before_import_cannot_mix_tiles(flag: str) -> None:
+    script = """
+import torch
+from kandinsky_sr.core.components.model.nn import flex
+from kandinsky_sr.core.components.model import nabla_cutedsl as n
+
+q = torch.zeros(1, 1, 256, 64)
+v = torch.zeros_like(q)
+v[:, :, 128:] = 1
+mask = n.block_mask_from_dense(torch.eye(2, dtype=torch.bool).view(1, 1, 2, 2))
+for call in (
+    lambda: flex(q, q, v, None, mask),
+    lambda: flex(q, q, v, block_mask=mask, kernel_options=n.CUTEDSL_KERNEL),
+    lambda: flex(q, q, v, block_mask=mask),
+):
+    try:
+        call()
+    except RuntimeError as err:
+        assert "requires torch.compile" in str(err), err
+    else:
+        raise AssertionError("uncompiled sparse attention was allowed")
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, flag: "1", "CUDA_VISIBLE_DEVICES": ""},
+        check=True,
+    )
+
+
+def test_torch_210_reports_fallback_reason(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.10.0+cu128")
+    backend, reason = nabla_cutedsl.select_nabla_backend("cutedsl", _CUDA)
+    assert backend == "flex"
+    assert "2.11" in reason
+
+
 def test_cutedsl_falls_back_to_flex_without_fa4(monkeypatch) -> None:
+    monkeypatch.setattr(torch, "__version__", "2.11.0+cu128")
     monkeypatch.setattr(nabla_cutedsl, "cutedsl_device_supported", lambda _: True)
     monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: False)
     assert nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) == "flex"
@@ -172,6 +243,7 @@ def test_cutedsl_falls_back_to_flex_without_fa4(monkeypatch) -> None:
 def test_cutedsl_runs_only_on_sm90(monkeypatch, capability: tuple[int, int], expected: str) -> None:
     """FA4 in the flash4 extra applies FlexAttention block sparsity on SM90; elsewhere it is unchecked or missing."""
     monkeypatch.setattr(nabla_cutedsl, "fa4_installed", lambda: True)
+    monkeypatch.setattr(torch, "__version__", "2.11.0+cu128")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "GPU")
     assert nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) == expected
@@ -182,19 +254,47 @@ def test_cutedsl_stays_on_flex_off_cuda(monkeypatch) -> None:
     assert nabla_cutedsl.resolve_nabla_backend("cutedsl", torch.device("cpu")) == "flex"
 
 
-def test_install_points_sr_attention_at_cutedsl() -> None:
+def test_install_only_affects_the_target_dit() -> None:
     from kandinsky_sr.core.components.model.nn import MultiheadSelfAttention  # noqa: PLC0415
 
+    target = torch.nn.Sequential(MultiheadSelfAttention(64, 64))
+    other = MultiheadSelfAttention(64, 64)
     original = MultiheadSelfAttention.attention_flex
-    install_nabla_cutedsl.done = False  # type: ignore[attr-defined]
-    try:
-        install_nabla_cutedsl()
-        assert MultiheadSelfAttention.attention_flex is nabla_cutedsl.attention_flex_cutedsl
-        install_nabla_cutedsl()
-        assert MultiheadSelfAttention.attention_flex is nabla_cutedsl.attention_flex_cutedsl
-    finally:
-        MultiheadSelfAttention.attention_flex = original
-        install_nabla_cutedsl.done = False  # type: ignore[attr-defined]
+    install_nabla_cutedsl(target)
+    install_nabla_cutedsl(target)
+    assert target[0].use_cutedsl
+    assert not other.use_cutedsl
+    assert not MultiheadSelfAttention(64, 64).use_cutedsl
+    assert MultiheadSelfAttention.attention_flex is original
+
+
+def test_only_compatible_calls_on_the_selected_model_use_cutedsl(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kandinsky_sr.core.components.model import nn  # noqa: PLC0415
+
+    target = nn.MultiheadSelfAttention(64, 64)
+    other = nn.MultiheadSelfAttention(64, 64)
+    install_nabla_cutedsl(target)
+    calls = []
+
+    def record_flash(_layer, _q, _k, v, _params):
+        calls.append("cutedsl")
+        return v.flatten(1)
+
+    def record_flex(_layer, _q, _k, v, **_kwargs):
+        calls.append("flex")
+        return v.flatten(1)
+
+    monkeypatch.setattr(nn, "attention_flex_cutedsl", record_flash)
+    monkeypatch.setattr(nn.MultiheadSelfAttention, "attention_flex", record_flex)
+    x = torch.randn(128, 64)
+    rope = torch.eye(2)
+    lengths = torch.tensor([0, 1])
+    params = {"attention_type": "nabla", "method": "topcdf", "visual_shape": (1, 8, 16)}
+    target(x, rope, lengths, params)
+    other(x, rope, lengths, params)
+    target(x, rope, lengths, {**params, "method": "topk"})
+    target(x, rope, lengths, {**params, "visual_shape": (1, 16, 8)})
+    assert calls == ["cutedsl", "flex", "flex", "flex"]
 
 
 def _two_document_mask() -> torch.Tensor:
@@ -215,14 +315,30 @@ def test_block_mask_keeps_every_block_as_full() -> None:
     assert block_mask.sparsity() == 100.0 * (1 - mask.float().mean().item())
 
 
-def test_block_mask_mod_is_not_the_default_noop() -> None:
-    """torch drops block sparsity for FLASH when mask_mod is the default noop."""
-    assert block_mask_from_dense(_two_document_mask()).mask_mod is not noop_mask
+@pytest.mark.parametrize("block_size", [64, ATTN_BLOCK])
+def test_token_mask_matches_full_blocks(block_size):
+    """Eager attention evaluates mask_mod alone, including at the tile boundary."""
+    grid = torch.tensor([[[[True, False], [False, True]], [[False, True], [True, False]]]])
+    mask = block_mask_from_dense(grid, block_size)
+    edge = torch.tensor([block_size - 1, block_size])
+    for head in range(2):
+        actual = mask.mask_mod(torch.tensor(0), torch.tensor(head), edge[:, None], edge[None, :])
+        torch.testing.assert_close(actual, grid[0, head])
+
+
+def test_flex_token_mask_broadcasts_rectangular_grid():
+    """Shared causal masks and cached attention may have different Q and KV lengths."""
+    grid = torch.tensor([[[[True, True, False], [False, False, True]]]])
+    mask = block_mask_from_bool(grid)
+    q = torch.tensor([63, 64])
+    k = torch.tensor([63, 64, 128])
+    actual = mask.mask_mod(torch.tensor(1), torch.tensor(3), q[:, None], k[None, :])
+    torch.testing.assert_close(actual, grid[0, 0])
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not nabla_cutedsl.fa4_installed(),
-    reason="needs CUDA and flash-attn-4",
+    not torch.cuda.is_available() or nabla_cutedsl.resolve_nabla_backend("cutedsl", _CUDA) != "cutedsl",
+    reason="needs SM90, PyTorch 2.11+ and flash-attn-4",
 )
 def test_flash_backend_honors_the_block_mask() -> None:
     """FlexAttention BACKEND=FLASH matches dense attention under the same block mask."""
@@ -239,3 +355,56 @@ def test_flash_backend_honors_the_block_mask() -> None:
     scores = (query.float() @ key.float().transpose(-1, -2)) * dim**-0.5
     expected = scores.masked_fill(~token_mask, float("-inf")).softmax(-1) @ value.float()
     assert (out.float() - expected).abs().max() < _FLASH_MAX_ERROR
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_masked_attention_inlines_without_graph_break(backend: str) -> None:
+    """The attention call itself must preserve isolation in a single outer graph."""
+    from kandinsky_sr.core.components.model.nn import flex  # noqa: PLC0415
+
+    mask = block_mask_from_dense(torch.eye(2, dtype=torch.bool).view(1, 1, 2, 2))
+
+    @torch.compile(backend=backend, fullgraph=True)
+    def outer(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return flex(q, q, v, block_mask=mask)
+
+    q = torch.zeros(1, 1, 256, 64)
+    v = torch.zeros_like(q)
+    v[:, :, 128:] = 1
+    torch.testing.assert_close(outer(q, v), v)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA FlexAttention")
+@pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
+@pytest.mark.parametrize("nabla", ["flex", "cutedsl"])
+@torch.no_grad()
+def test_outer_compile_keeps_packed_tiles_isolated(backend, nabla):
+    from kandinsky_sr.core.components.model.nn import MultiheadSelfAttention  # noqa: PLC0415
+
+    if nabla == "cutedsl" and nabla_cutedsl.resolve_nabla_backend(nabla, _CUDA) != nabla:
+        pytest.skip("needs SM90, PyTorch 2.11+ and flash-attn-4")
+    layer = MultiheadSelfAttention(64, 64).to(device=_CUDA, dtype=torch.bfloat16).eval()
+    for proj in (layer.to_query, layer.to_key, layer.to_value, layer.out_layer):
+        proj.weight.zero_()
+        proj.bias.zero_()
+    torch.nn.init.eye_(layer.to_value.weight)
+    torch.nn.init.eye_(layer.out_layer.weight)
+    if nabla == "cutedsl":
+        install_nabla_cutedsl(layer)
+    seq = torch.tensor([0, 1, 2], device=_CUDA, dtype=torch.int32)
+    params = {
+        "attention_type": "nabla",
+        "method": "topcdf",
+        "visual_shape": (2, 8, 16),
+        "visual_seqlens": seq,
+        "wT": 11,
+        "wH": 7,
+        "wW": 7,
+        "P": 0.8,
+        "add_sta": True,
+    }
+    x = torch.zeros(256, 64, device=_CUDA, dtype=torch.bfloat16)
+    x[128:] = 1
+    run = torch.compile(layer, backend=backend)
+    out = run(x, torch.eye(2, device=_CUDA), seq, params)
+    torch.testing.assert_close(out, x)

@@ -166,7 +166,7 @@ def load_single_latent_upscaler(
 
 
 def drop_unused_modules(upscaler: nn.Module, model_conf: ModelConfig) -> list[str]:
-    """Free the children of ``upscaler`` that its inference ``forward`` never runs; outputs stay bit-identical.
+    """Free unused LU weights while preserving the containers needed for inference.
 
     The released x2 upscaler stores the x4 backbone it was initialized from
     (``input_proj``, ``pre_blocks``, ...), and a multi-scale x4 upscaler its
@@ -186,9 +186,17 @@ def drop_unused_modules(upscaler: nn.Module, model_conf: ModelConfig) -> list[st
     replica.target_scale = upscaler.target_scale  # type: ignore[assignment]
     probe = meta_probe_latents(model_conf.in_channels)
     unused = unused_children(replica, partial(run_latent_upscaler, replica, probe))
-    freed = [name for name in unused if getattr(upscaler, name) is not None]
-    for name in freed:
+    freed = []
+    for name in unused:
+        child = getattr(upscaler, name)
+        if child is None:
+            continue
+        # Forward hooks miss direct x2_branch method calls and iteration over
+        # empty stages. Removing these containers saves no tensor memory.
+        if next(child.parameters(), None) is None and next(child.buffers(), None) is None:
+            continue
         setattr(upscaler, name, None)
+        freed.append(name)
     return freed
 
 
