@@ -1,6 +1,7 @@
 import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint_sequential, checkpoint
 
 def cast_tuple(t, length=1):
@@ -8,6 +9,23 @@ def cast_tuple(t, length=1):
 
 
 class SafeConv3d(nn.Conv3d):
+    def _conv_forward(self, input, weight, bias):
+        # PyTorch 2.9.1+cu130 / cuDNN 9.13 on sm_120 hits a ~12x memory fallback
+        # for contiguous NCDHW bf16/fp16 conv3d; channels_last_3d avoids it.
+        if input.is_cuda and input.ndim == 5 and (
+            input.dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled("cuda")
+        ):
+            return F.conv3d(
+                input.to(memory_format=torch.channels_last_3d),
+                weight.to(memory_format=torch.channels_last_3d),
+                bias,
+                self.stride,
+                self.padding,
+                self.dilation,
+                self.groups,
+            )
+        return super(SafeConv3d, self)._conv_forward(input, weight, bias)
+
     def forward(self, x, write_to=None, transform=None):
         if transform is None:
             transform = lambda x: x

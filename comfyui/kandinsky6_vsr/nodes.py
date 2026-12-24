@@ -368,8 +368,13 @@ class _SRRun:
         self.sr_model, self.sr_vae, self.upscaler = sr_model, sr_vae, upscaler
         self.memory, self.progress = memory, progress
         self.device = sr_model.load_device
+        self._last_patcher = None
 
     def _load(self, patcher, stage):
+        if self._last_patcher is not patcher:
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+            self._last_patcher = patcher
         mm.load_models_gpu([patcher], memory_required=self.memory[stage])
 
     def encode_video(self, video):

@@ -214,17 +214,8 @@ class CachedCausalVAE(CausalVAE):
 
         # Compute latent segment sizes.
         if split_list is None:
-            default_split_size = 16 // self.conf["enc"]["temporal_compress_times"]
-            time_dim = z.shape[2]
-            if time_dim == 1:
-                # image
-                split_list = [1]
-            else:
-                splits_num = (time_dim - 1) // default_split_size
-                split_list = [default_split_size] * splits_num
-                if (time_dim - 1) % default_split_size != 0:
-                    split_list.append((time_dim - 1) % default_split_size)
-                split_list[0] += 1
+            # 1 latent frame per segment keeps KVAE decode within 16 GB VRAM.
+            split_list = [1] * z.shape[2]
         else:        
             split_list = [
                 math.ceil(size / self.conf["enc"]["temporal_compress_times"])
