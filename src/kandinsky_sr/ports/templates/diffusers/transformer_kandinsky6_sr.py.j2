@@ -75,7 +75,7 @@ class Kandinsky6SRAttentionProcessor(Kandinsky6AttnProcessor):
                     parallel_config=self._parallel_config,
                 )[0]
             )
-        return torch.cat(outputs, dim=0)
+        return torch.cat(outputs, dim=0).flatten(-2, -1)
 
     @staticmethod
     def assemble_cached_attention_inputs(
