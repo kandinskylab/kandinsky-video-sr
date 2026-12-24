@@ -10,7 +10,6 @@ import sys
 
 import pytest
 import torch
-from torch.nn.attention.flex_attention import noop_mask
 
 from kandinsky_sr.core.components.model import nabla_cutedsl
 from kandinsky_sr.core.components.model.nabla_cutedsl import (
@@ -26,6 +25,7 @@ from kandinsky_sr.core.components.model.nabla_cutedsl import (
     sr_sequence_fits_cutedsl,
     topcdf_mask,
 )
+from kandinsky_sr.core.components.model.utils import block_mask_from_bool
 
 _ODD_LATENT_FRAMES = (31, 61)
 _ATTN_REL_L2 = 0.05
@@ -159,6 +159,15 @@ def test_flash_attn_4_distribution_and_module_enable_cutedsl(monkeypatch: pytest
     assert nabla_cutedsl.fa4_installed()
 
 
+@pytest.fixture
+def isolated_compiler():
+    """Keep the forced math backends from exhausting the GPU kernel's Dynamo cache."""
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+@pytest.mark.usefixtures("isolated_compiler")
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 @pytest.mark.parametrize("block_size", [64, 128])
 def test_forced_math_backend_cannot_mix_tiles(backend: str, block_size: int) -> None:
@@ -176,10 +185,8 @@ def test_forced_math_backend_cannot_mix_tiles(backend: str, block_size: int) -> 
         else:
             mask = nablaT_v2_doc(q, q, seq, 2, 1, 2)
             options = {"BLOCK_M": 64, "BLOCK_N": 64}
-        with pytest.raises(RuntimeError, match="requires torch.compile"):
-            flex(q, q, v, block_mask=mask, kernel_options=options)
-        with pytest.raises(RuntimeError, match="requires torch.compile"):
-            flex(q, q, v, None, mask)
+        torch.testing.assert_close(flex(q, q, v, block_mask=mask, kernel_options=options), v)
+        torch.testing.assert_close(flex(q, q, v, None, mask), v)
 
 
 @pytest.mark.parametrize("flag", ["TORCHDYNAMO_DISABLE", "TORCH_COMPILE_DISABLE"])
@@ -203,7 +210,7 @@ for call in (
     except RuntimeError as err:
         assert "requires torch.compile" in str(err), err
     else:
-        raise AssertionError("uncompiled block-only mask was allowed")
+        raise AssertionError("uncompiled sparse attention was allowed")
 """
     subprocess.run(
         [sys.executable, "-c", script],
@@ -308,9 +315,25 @@ def test_block_mask_keeps_every_block_as_full() -> None:
     assert block_mask.sparsity() == 100.0 * (1 - mask.float().mean().item())
 
 
-def test_block_mask_mod_is_not_the_default_noop() -> None:
-    """torch drops block sparsity for FLASH when mask_mod is the default noop."""
-    assert block_mask_from_dense(_two_document_mask()).mask_mod is not noop_mask
+@pytest.mark.parametrize("block_size", [64, ATTN_BLOCK])
+def test_token_mask_matches_full_blocks(block_size):
+    """Eager attention evaluates mask_mod alone, including at the tile boundary."""
+    grid = torch.tensor([[[[True, False], [False, True]], [[False, True], [True, False]]]])
+    mask = block_mask_from_dense(grid, block_size)
+    edge = torch.tensor([block_size - 1, block_size])
+    for head in range(2):
+        actual = mask.mask_mod(torch.tensor(0), torch.tensor(head), edge[:, None], edge[None, :])
+        torch.testing.assert_close(actual, grid[0, head])
+
+
+def test_flex_token_mask_broadcasts_rectangular_grid():
+    """Shared causal masks and cached attention may have different Q and KV lengths."""
+    grid = torch.tensor([[[[True, True, False], [False, False, True]]]])
+    mask = block_mask_from_bool(grid)
+    q = torch.tensor([63, 64])
+    k = torch.tensor([63, 64, 128])
+    actual = mask.mask_mod(torch.tensor(1), torch.tensor(3), q[:, None], k[None, :])
+    torch.testing.assert_close(actual, grid[0, 0])
 
 
 @pytest.mark.skipif(
@@ -335,34 +358,24 @@ def test_flash_backend_honors_the_block_mask() -> None:
 
 
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
-def test_outer_compile_leaves_masked_kernel_outside_its_graph(monkeypatch, backend):
-    from kandinsky_sr.core.components.model import nn  # noqa: PLC0415
+def test_masked_attention_inlines_without_graph_break(backend: str) -> None:
+    """The attention call itself must preserve isolation in a single outer graph."""
+    from kandinsky_sr.core.components.model.nn import flex  # noqa: PLC0415
 
-    # CPU Inductor cannot run FlexAttention on every platform. A recording
-    # backend tells us whether the inner kernel kept its own compiler.
-    compiled = []
-
-    def record(graph, example_inputs):
-        compiled.append(graph)
-        return graph.forward
-
-    @torch.compile(backend=record)
-    def probe(q, k, v, *args, **kwargs):
-        return v.clone()
-
-    monkeypatch.setattr(nn, "_masked_flex_attention", probe)
     mask = block_mask_from_dense(torch.eye(2, dtype=torch.bool).view(1, 1, 2, 2))
 
-    def outer(x):
-        return nn.flex(x, x, x, block_mask=mask)
+    @torch.compile(backend=backend, fullgraph=True)
+    def outer(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return flex(q, q, v, block_mask=mask)
 
-    x = torch.zeros(1, 1, 256, 64)
-    torch.testing.assert_close(torch.compile(outer, backend=backend)(x), x)
-    assert compiled
+    q = torch.zeros(1, 1, 256, 64)
+    v = torch.zeros_like(q)
+    v[:, :, 128:] = 1
+    torch.testing.assert_close(outer(q, v), v)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA FlexAttention")
-@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+@pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
 @pytest.mark.parametrize("nabla", ["flex", "cutedsl"])
 @torch.no_grad()
 def test_outer_compile_keeps_packed_tiles_isolated(backend, nabla):

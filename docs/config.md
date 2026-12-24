@@ -45,18 +45,15 @@ sparse blocks, so their outputs can differ slightly.
 
 ### Sparse attention compilation
 
-The DiT automatically compiles sparse NABLA attention with TorchInductor. The CLI needs no extra flags.
-Without compilation, FlexAttention can ignore the block mask that keeps tiles independent.
-The pipeline stops with an error if it cannot run the compiled sparse kernel. Dense FlashAttention
-can still run with compilation disabled.
+The CLI automatically compiles sparse NABLA attention with TorchInductor, including
+when you use `split_eager` for the KVAE. If you see `Block-sparse NABLA requires torch.compile`,
+unset `TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python.
 
-If you see `Block-sparse NABLA requires torch.compile with Inductor to isolate tiles`, unset
-`TORCHDYNAMO_DISABLE` and `TORCH_COMPILE_DISABLE` before starting Python. Keep the default
-Inductor backend and avoid forcing `eager` or `aot_eager` via `torch.compiler.set_stance`.
-
-If an embedding application wraps the DiT in `torch.compile`, allow graph breaks
-(the default). Sparse attention runs in its own Inductor graph so that even an
-outer `backend="eager"` or `backend="aot_eager"` preserves tile boundaries.
+If you compile the DiT yourself, keep the default Inductor backend for video inference.
+Each NABLA backend builds its token mask from the blocks it selected. This keeps
+packed tiles independent even when an outer `torch.compile` uses `eager` or `aot_eager`.
+Reserve those backends for small debugging inputs because they can materialize a full
+attention matrix and run out of memory.
 
 ## KVAE backends
 

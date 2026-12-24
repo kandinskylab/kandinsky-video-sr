@@ -61,7 +61,6 @@ def flash_attn_funcs() -> tuple[Any, Any]:
     return flash_attn_varlen_func, flash_attn_varlen_qkvpacked_func
 
 
-
 def _ensure_nabla_compatible_flex_bwd_configs() -> None:
     """Guarantee flex_attention's backward keeps a 64-block-compatible config.
 
@@ -134,34 +133,16 @@ def _ensure_nabla_compatible_flex_bwd_configs() -> None:
 _ensure_nabla_compatible_flex_bwd_configs()
 
 
-_NABLA_COMPILE_ERROR = "Block-sparse NABLA requires torch.compile with Inductor to isolate tiles"
-
-
 @torch.compile(mode="max-autotune-no-cudagraphs", dynamic=True)
-def _masked_flex_attention(*args: Any, **kwargs: Any) -> Tensor:
-    # Also catch disabled compilation and Dynamo falling back to eager.
-    if not torch.compiler.is_compiling():
-        raise RuntimeError(_NABLA_COMPILE_ERROR)
-    return flex_attention(*args, **kwargs)
-
-
-# A caller's torch.compile(backend="eager") would inline the nested
-# compiled function and silently ignore full blocks. Break the outer graph
-# here but let _masked_flex_attention compile with its own Inductor backend.
-@torch.compiler.disable(recursive=False)
 def flex(
     query: Tensor, key: Tensor, value: Tensor, score_mod: Any = None, block_mask: Any = None, *args: Any, **kwargs: Any
 ) -> Tensor:
-    """Require a kernel that honors the full-block lists separating packed tiles."""
-    if block_mask is None:
-        return flex_attention(query, key, value, score_mod, block_mask, *args, **kwargs)
-    # Dynamo can trace an eager backend. Reject it before tracing so an
-    # exception cannot make Dynamo skip this frame on subsequent normal calls.
-    # PyTorch exposes no public getter for set_stance.
-    stance = torch._dynamo.eval_frame._stance
-    if stance.backend not in (None, "inductor") or stance.stance == "aot_eager_then_compile":
-        raise RuntimeError(_NABLA_COMPILE_ERROR)
-    return _masked_flex_attention(query, key, value, score_mod, block_mask, *args, **kwargs)
+    """Run sparse attention in the caller's graph or compile it on its own."""
+    # The math fallback honors mask_mod but materializes quadratic scores.
+    # Avoid silently taking that path if compilation is disabled globally.
+    if block_mask is not None and not torch.compiler.is_compiling():
+        raise RuntimeError("Block-sparse NABLA requires torch.compile for sparse execution")
+    return flex_attention(query, key, value, score_mod, block_mask, *args, **kwargs)
 
 
 # Without FA3 the only varlen entry points available are FA2's

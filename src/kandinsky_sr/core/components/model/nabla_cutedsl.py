@@ -210,26 +210,22 @@ def nabla_topcdf(  # noqa: PLR0913 — document lengths ride with the mask knobs
     return mask
 
 
-def keep_every_token(batch: Tensor, head: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
-    """Token mask that keeps everything, written so torch does not see it as the default noop.
-
-    FlexAttention ``BACKEND=FLASH`` (torch 2.11) passes the block lists to the kernel only when the
-    mask graph is not the default ``full`` op. With :func:`noop_mask` it silently runs dense attention.
-    Every kept block is full, so the kernel never evaluates this function.
-    """
-    return q_idx >= 0
-
-
 def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMask:
-    """Pack a dense ``(batch, heads, n, n)`` bool mask into a FlexAttention BlockMask.
+    """Pack a boolean (batch, heads, queries, keys) block grid for FlexAttention.
 
-    Every kept block goes into the full-block lists and none into the partial ones. FLASH
-    needs full blocks to apply block sparsity, and the compiled kernels (FLASH and Triton)
-    then never evaluate the token mask. That mask keeps every token, so uncompiled
-    ``flex_attention`` and its math fallback read the mask as dense: run this block mask
-    only through the compiled ``flex`` of the SR DiT. The query-side lists only serve the
-    backward pass, so they are not built.
+    FLASH needs full blocks and a nontrivial mask_mod. Eager backends ignore
+    the block lists and evaluate mask_mod directly, so both must represent
+    the same grid. No token-sized mask is allocated here.
     """
+
+    # Under dynamic compilation FLASH cannot lower a captured symbolic
+    # block size. Use the module constant for the native 128-token kernel.
+    def allowed(b: Tensor, h: Tensor, q: Tensor, k: Tensor) -> Tensor:
+        return mask[b, h, q // ATTN_BLOCK, k // ATTN_BLOCK]
+
+    def allowed_custom(b: Tensor, h: Tensor, q: Tensor, k: Tensor) -> Tensor:
+        return mask[b, h, q // block_size, k // block_size]
+
     counts = mask.sum(dim=-1).to(torch.int32)
     columns = mask.shape[-1]
     index = torch.arange(columns, device=mask.device).view(1, 1, 1, columns).expand_as(mask)
@@ -241,7 +237,7 @@ def block_mask_from_dense(mask: Tensor, block_size: int = ATTN_BLOCK) -> BlockMa
         counts,
         indices,
         BLOCK_SIZE=block_size,
-        mask_mod=keep_every_token,
+        mask_mod=allowed if block_size == ATTN_BLOCK else allowed_custom,
         compute_q_blocks=False,
     )
 
