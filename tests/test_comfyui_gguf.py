@@ -9,9 +9,10 @@ import torch
 from diffusers.models.model_loading_utils import load_gguf_checkpoint
 from diffusers.quantizers.gguf.utils import dequantize_gguf_tensor
 
+from kandinsky6_vsr.bundle_sampling import read_bundle_sampling
 from kandinsky6_vsr.gguf_weights import GGUFLinear, load_gguf_weights
 
-from .conftest import COMFYUI_PACK_DIR
+from .conftest import COMFYUI_PACK_DIR, PIFLOW_SHIFT
 
 BUNDLE = "Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF"
 WEIGHT = "block.feed_forward.net.0.proj.weight"
@@ -97,3 +98,62 @@ def test_gguf_template_has_low_memory_settings():
     assert widgets["Kandinsky6VSRUpscale"][-2:] == [True, True]
     note = next(node for node in graph["nodes"] if node["type"] == "MarkdownNote")
     assert graph["extra"]["kandinsky6_variant"] == note["properties"]["kandinsky6_variant"] == "gguf"
+
+
+@pytest.mark.parametrize("variant", ["gguf", "diffusers"])
+def test_download_repairs_configs_beside_selected_weights(tmp_path, make_bundle, monkeypatch, variant):
+    pytest.importorskip("aiohttp")
+    downloads = importlib.import_module("model_downloads")
+    source = make_bundle()
+    models = tmp_path / "models"
+    default = models / "diffusion_models"
+    extra = tmp_path / "extra"
+    roots = {"diffusion_models": [extra, default]}
+    plan = downloads.model_plan(COMFYUI_PACK_DIR / "example_workflows", variant)
+    # A previous download left JSON files in the default folder. ComfyUI
+    # resolves the transformer and KVAE from the first configured folder.
+    for entry in plan:
+        path = default / entry["name"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"existing")
+        if not entry["name"].endswith(".json") and not entry["filename"].startswith("latent_upscaler/"):
+            weight = extra / entry["name"]
+            weight.parent.mkdir(parents=True, exist_ok=True)
+            weight.write_bytes(b"selected")
+
+    missing = {item["filename"] for item in plan if not downloads.existing_model(item, models, roots)}
+    expected = {"transformer/config.json", "scheduler/scheduler_config.json", "model_index.json", "vae/config.json"}
+    assert missing == expected
+
+    def download(*, filename, local_dir, **_kwargs):
+        assert filename in expected
+        local_dir.mkdir(parents=True, exist_ok=True)
+        target = local_dir / "download"
+        target.write_bytes((source / filename).read_bytes())
+        return target
+
+    monkeypatch.setattr(downloads, "hf_hub_download", download)
+    for entry in plan:
+        downloads.download_model(entry, models, roots)
+        assert downloads.download_model(entry, models, roots) == "reused"
+        assert (default / entry["name"]).read_bytes() == b"existing"
+
+    bundle = extra / plan[0]["name"].split("/")[0]
+    assert read_bundle_sampling(bundle / "transformer")["shift"] == PIFLOW_SHIFT
+    assert (bundle / "vae/config.json").is_file()
+    assert not (bundle / "latent_upscaler").exists()
+
+
+def test_download_rejects_config_symlink_outside_weight_root(tmp_path):
+    pytest.importorskip("aiohttp")
+    downloads = importlib.import_module("model_downloads")
+    plan = downloads.model_plan(COMFYUI_PACK_DIR / "example_workflows", "gguf")
+    weight = next(item for item in plan if item["name"].endswith(".gguf"))
+    config = next(item for item in plan if item["filename"] == "transformer/config.json")
+    extra = tmp_path / "extra"
+    path = extra / weight["name"]
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"gguf")
+    (path.parent / "transformer").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="outside"):
+        downloads.download_model(config, tmp_path / "models", {"diffusion_models": [extra]})

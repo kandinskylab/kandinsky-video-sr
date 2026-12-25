@@ -46,8 +46,10 @@ only its own bundle. The **Kandinsky 6** menu also offers both downloads.
 The button downloads the VSR DiT, KVAE and both latent-upscaler entries,
 including all required JSON configs. The standard bundle goes into
 `ComfyUI/models/diffusion_models/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers/`.
-Existing files and configured extra model paths are reused. Nothing is downloaded
-during extension install or startup. Allow enough disk space for the HF weights.
+If weights already exist in an extra model folder, **Download models** adds
+missing JSON files there, following ComfyUI's search order. For read-only
+folders, install the complete bundle manually. The extension downloads nothing
+during installation or startup.
 
 For gated/private models, obtain access and run `hf auth login` on the ComfyUI
 server first.
