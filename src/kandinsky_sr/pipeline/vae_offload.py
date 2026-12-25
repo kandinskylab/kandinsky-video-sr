@@ -14,8 +14,8 @@ from kandinsky_sr.core.utils.offload import OffloadHandle
 
 
 def register_vae(offload: OffloadHandle, vae: nn.Module) -> None:
-    """Register independent KVAE halves only when the factory loads them on CPU."""
-    if offload.strategy != "none" and isinstance(vae, (CompiledCachedCausalVAE, SplitSRVAE)):
+    """Only module offload splits KVAE. K6 block offload stages the whole "vae" during warmup."""
+    if offload.strategy == "module" and isinstance(vae, (CompiledCachedCausalVAE, SplitSRVAE)):
         model = vae.vae if isinstance(vae, SplitSRVAE) else vae
         offload.register("vae_encoder", model.encoder)
         offload.register("vae_decoder", model.decoder)

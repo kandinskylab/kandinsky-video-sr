@@ -16,7 +16,7 @@ from kandinsky_sr.pipeline.vae_offload import register_vae
 
 
 class StrictOffload:
-    strategy = "block"
+    strategy = "module"
 
     def __init__(self):
         self.active = ()
@@ -187,7 +187,6 @@ def test_compiled_vae_warmup_only_decodes_strip_widths(monkeypatch):
 
 def test_module_offload_warms_only_decoder(monkeypatch):
     offload = StrictOffload()
-    offload.strategy = "module"
     vae = _kvae("torch")
     register_vae(offload, vae)
     active = []
@@ -207,3 +206,49 @@ def test_resident_kvae_preserves_single_registration():
     vae = _kvae("split")
     register_vae(offload, vae)
     assert offload.registered == {"vae": vae}
+
+
+@pytest.mark.parametrize("backend", ["torch", "split", "split_eager"])
+@pytest.mark.parametrize("outer_stage", [True, False])
+def test_block_warmup_accepts_k6_and_direct_calls(monkeypatch, backend, outer_stage):
+    class BlockOffload(StrictOffload):
+        strategy = "block"
+
+        @contextmanager
+        def use(self, name):
+            assert not torch.is_grad_enabled()
+            assert name == "vae" and self.registered[name] is vae
+            with super().use(name):
+                yield
+
+    offload = BlockOffload()
+    vae = _kvae(backend)
+    register_vae(offload, vae)
+    assert offload.registered == {"vae": vae}
+
+    # Simulate K6 binding the KVAE weights to CUDA while its stage is active.
+    def parameters():
+        yield SimpleNamespace(dtype=torch.bfloat16, is_cuda=bool(offload.active))
+
+    calls = []
+
+    def decode(_z):
+        assert not torch.is_grad_enabled()
+        calls.append(offload.active)
+
+    vae.parameters = parameters
+    vae.decode = decode
+    pipe = SimpleNamespace(
+        dit=SimpleNamespace(in_visual_dim=1), vae=vae, sr_params=SimpleNamespace(visual_size=[512]), offload=offload
+    )
+    monkeypatch.setattr(warmup.constants, "VAE_SPATIAL_FACTOR", 16)
+    if outer_stage:
+        with torch.no_grad(), pipe.offload.use("vae"):
+            warmup.compile_vae_decode(pipe, "cpu", bases=[(512, 768)])
+            assert offload.active == ("vae",)
+    else:
+        with torch.enable_grad():
+            warmup.compile_vae_decode(pipe, "cpu", bases=[(512, 768)])
+            assert torch.is_grad_enabled()
+    assert calls == offload.events == [("vae",)]
+    assert not offload.active

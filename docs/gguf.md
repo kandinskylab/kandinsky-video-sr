@@ -92,9 +92,11 @@ See [output quality](benchmarks.md#output-quality) for the comparison with BF16 
 
 In the native Python API, pass an
 [`OffloadHandle`](../src/kandinsky_sr/core/utils/offload.py) to `load_sr_pipeline(..., offload=...)`.
-With `module` or `block` offload, the handle must accept `vae_encoder` and `vae_decoder`
+With `module` offload, the handle must accept `vae_encoder` and `vae_decoder`
 alongside `dit` and the optional `latent_upscaler`. The native pipeline loads one KVAE half
 at a time for `torch`, `eager`, `split` and `split_eager`. Magi keeps the single `vae` registration.
+Block offload also keeps `vae` so Kandinsky 6 can stage the full KVAE before calling
+`compile_vae_decode`. Direct calls to this helper also load the KVAE for warmup.
 Custom samplers can access both halves together. The CLI has no offload flag.
 
 On one H100, a separate ×2 test with GGUF Q8_0, `split_eager` and Flex processed 169 frames

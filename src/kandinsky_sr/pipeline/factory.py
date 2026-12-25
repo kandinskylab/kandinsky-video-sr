@@ -43,8 +43,8 @@ def load_sr_pipeline(  # noqa: PLR0913
     ``compile_vae_decode``) are the caller's choice, as in the ``kandy-sr`` CLI.
     The embedding application decides how SR modules are offloaded: pass an
     ``offload`` handle and the DiT / VAE / latent upscaler are registered on it
-    under the names the stages use. Offloaded torch and split KVAE use
-    ``vae_encoder`` and ``vae_decoder`` separately. Other VAEs use ``vae``.
+    under the names the stages use. With module offload, torch and split KVAE use
+    ``vae_encoder`` and ``vae_decoder`` separately. Block offload and other VAEs keep ``vae``.
     Without a handle every module stays resident.
     """
     sr_cfg = load_sr_config_yaml(config) if isinstance(config, (str, Path)) else config

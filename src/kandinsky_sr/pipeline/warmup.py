@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -158,6 +159,7 @@ def clip_base_resolution(components: Any, source_hw: tuple[int, int]) -> tuple[i
     return _closest_base_resolution(source_hw[0], source_hw[1], int(components.sr_params.visual_size[0]))
 
 
+@torch.no_grad()
 def compile_vae_decode(components: Any, device: int | str, bases: Sequence[tuple[int, int]] | None = None) -> None:
     """Compile the VAE decode for the given base resolutions (default: every trained one).
 
@@ -182,9 +184,13 @@ def compile_vae_decode(components: Any, device: int | str, bases: Sequence[tuple
     vae, dit = components.vae, components.dit
     visual_size = int(components.sr_params.visual_size[0])
     t_latent = (constants.TRAINED_NUM_FRAMES - 1) // constants.VAE_TEMPORAL_FACTOR + 1
-    dtype = next(vae.parameters(), torch.zeros(1, dtype=torch.bfloat16)).dtype
+    weight = next(vae.parameters(), None)
+    dtype = weight.dtype if weight is not None else torch.bfloat16
     offload = getattr(components, "offload", None) or NoOpOffload()
-    with use_vae(offload, vae, "decoder"):
+    # K6 may already have staged the whole KVAE with offload.use("vae").
+    # BlockOffload binds its parameters on CUDA and disallows nested stages.
+    staged = offload.strategy == "block" and weight is not None and weight.is_cuda
+    with nullcontext() if staged else use_vae(offload, vae, "decoder"):
         for base_h, base_w in bases if bases is not None else constants.RESOLUTIONS[visual_size]:
             h, w = base_h // constants.VAE_SPATIAL_FACTOR, base_w // constants.VAE_SPATIAL_FACTOR
             logger.info(
@@ -198,12 +204,12 @@ def compile_vae_decode(components: Any, device: int | str, bases: Sequence[tuple
             for width in sorted({end - start for start, end in spans}):
                 z = torch.zeros(1, dit.in_visual_dim, t_latent, h, width, device=device, dtype=dtype)
                 z = z.to(memory_format=torch.channels_last_3d)
-                with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     vae.decode(z)
     torch.cuda.empty_cache()
 
 
-def warmup_target_pass(  # noqa: PLR0913
+def warmup_target_pass(  # noqa: PLR0913, PLR0917
     components: Any,
     run_config: Any,
     source_hw: tuple[int, int],
