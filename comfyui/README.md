@@ -103,3 +103,26 @@ as the template does.
 Turn it on to use sparse NABLA attention; its first run compiles kernels and
 subsequent runs reuse them. Compare runtime and output quality for your video.
 DiT and KVAE are not compiled in either mode.
+
+### KVAE and GPU memory
+
+Choose `vae_backend` in **Kandinsky6 SR VAE Loader** and `module_offload` in
+**Kandinsky6 SR Upscale**. Existing workflows keep their defaults.
+
+| KVAE backend | Module offload | How it runs |
+|---|---|---|
+| `eager` | Off (default) | Cached KVAE with temporal segments. ComfyUI manages model residency. |
+| `split_eager` | Off | KVAE processes spatial tiles without compiling the model. ComfyUI can keep weights on the GPU between tiles. |
+| `split_eager` | On | ComfyUI loads the encoder and decoder separately and returns each SR module to CPU after use. This saves VRAM but adds transfers for every tile batch. |
+
+`split_eager` uses the same KVAE checkpoint and config as `eager`. Keep the
+`runtime/core/components/split_vae/assets` directory in the node pack.
+The loader checks the bundled temporal kernels against the encoder weights.
+On CUDA, Split KVAE uses Triton to fuse normalization and activation in the
+encoder and decoder. This leaves the temporal context unchanged.
+
+Module offload also works with `eager`. Use a ComfyUI version with
+`unload_model_and_clones` (tested on 0.48.0) and CPU offloading enabled.
+Avoid `--highvram` and `--gpu-only`. Offloading frees inactive weights.
+The active codec still needs memory for intermediate tensors, so longer clips
+can exceed the available VRAM even with a tile batch size of 1.

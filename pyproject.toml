@@ -157,5 +157,8 @@ known-first-party = ["kandinsky_sr", "kandinsky6_vsr"]
 "src/kandinsky_sr/core/components/split_vae/split_*.py" = ["E501", "E741", "N", "PL", "UP", "SIM", "ERA", "B", "I", "W"]
 "src/kandinsky_sr/core/components/split_vae/vae_*.py" = ["E501", "E741", "N", "PL", "UP", "SIM", "ERA", "B", "I", "W"]
 
+"comfyui/kandinsky6_vsr/runtime/core/components/split_vae/split_*.py" = ["E501", "E741", "N", "PL", "UP", "SIM", "ERA", "B", "I", "W"]
+"comfyui/kandinsky6_vsr/runtime/core/components/split_vae/vae_*.py" = ["E501", "E741", "N", "PL", "UP", "SIM", "ERA", "B", "I", "W"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

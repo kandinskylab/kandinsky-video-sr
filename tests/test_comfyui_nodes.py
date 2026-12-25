@@ -308,7 +308,7 @@ def test_vae_loader_builds_eager_codec_without_compiling(native, monkeypatch, tm
     assert constructor.call_args.kwargs["encoder_conf"]["z_channels"] == 64
     module.init_from_ckpt.assert_called_once_with(str(checkpoint))
     assert loaded.module is module
-    assert loaded.patcher is patcher
+    assert loaded.patcher is loaded.decoder_patcher is patcher
     assert loaded.scaling_factor == architecture.scaling_factor
     assert not module.training
     assert all(not parameter.requires_grad for parameter in module.parameters())
@@ -367,3 +367,132 @@ def test_single_device_context_parallel_remains_a_noop(native, monkeypatch):
     image = torch.randn(1, 3, 9, 8, 8)
     assert native.distributed._conv_gather(image, dim=2, kernel_size=3) is image
     assert native.distributed._conv_split(image, dim=2, kernel_size=3) is image
+
+
+def test_split_eager_loader_uses_bundle_and_preserves_old_defaults(native, monkeypatch, tmp_path):
+    nodes = native.nodes
+    options = nodes.Kandinsky6SRVAELoader.INPUT_TYPES()["optional"]["vae_backend"]
+    assert options[0] == ["eager", "split_eager"]
+    assert options[1]["default"] == "eager"
+    assert nodes.Kandinsky6VSRUpscale.INPUT_TYPES()["optional"]["module_offload"][1]["default"] is False
+    path = tmp_path / "diffusion_pytorch_model.safetensors"
+    path.touch()
+    arch = SimpleNamespace(encoder_params={"z_channels": 64}, decoder_params={"z_channels": 64}, scaling_factor=0.91)
+    monkeypatch.setattr(nodes, "_resolve_model_file", lambda *_: path)
+    monkeypatch.setattr(nodes, "_diffusers_config", lambda _: {"spatial_factor": 16, "temporal_factor": 4})
+    monkeypatch.setattr(nodes, "kvae_architecture", lambda _: arch)
+    codec = torch.nn.Module()
+    codec.vae = torch.nn.Module()
+    codec.vae.encoder = torch.nn.Linear(1, 1)
+    codec.vae.decoder = torch.nn.Linear(1, 1)
+    monkeypatch.setattr(nodes, "_patcher", lambda model, *_: SimpleNamespace(model=model))
+    with (
+        mock.patch.object(torch, "compile", side_effect=AssertionError("unexpected compile")),
+        mock.patch("kandinsky6_vsr.runtime.core.components.split_vae.SplitEagerKVAE", return_value=codec) as build,
+    ):
+        (loaded,) = nodes.Kandinsky6SRVAELoader().load_vae(path.name, "split_eager")
+    build.assert_called_once_with(arch.encoder_params, arch.decoder_params, str(path))
+    assert loaded.patcher.model is codec.vae.encoder
+    assert loaded.decoder_patcher.model is codec.vae.decoder
+    assert loaded.scaling_factor == arch.scaling_factor
+    assert not loaded.module.training
+
+
+@pytest.mark.parametrize("with_lu", [False, True])
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_module_offload_is_scoped_to_sr_stages(native, monkeypatch, with_lu, offload, split):
+    nodes = native.nodes
+    device = torch.device("cpu")
+
+    def patcher(name):
+        return SimpleNamespace(name=name, load_device=device, offload_device=device, loaded_size=lambda: 0)
+
+    model = patcher("dit")
+    model.model = SimpleNamespace(diffusion_model=None, get_dtype_inference=lambda: torch.float32)
+    model.model_options = {"transformer_options": {"k6_vsr_disable_nabla": True}}
+    vae = nodes.K6SRVAE(None, patcher("encoder"), patcher("decoder") if split else None)
+    # A previous workflow may have left both halves resident.
+    vae.patcher.loaded_size = vae.decoder_patcher.loaded_size = lambda: 1
+    lu = SimpleNamespace(patcher=patcher("lu")) if with_lu else None
+    events = []
+
+    def unload(p, *, unload_additional_models):
+        assert not unload_additional_models
+        events.append(p.name)
+
+    monkeypatch.setattr(nodes.mm, "unload_model_and_clones", unload, raising=False)
+    monkeypatch.setattr(nodes.mm, "unload_all_models", mock.Mock(side_effect=AssertionError("global unload")))
+    monkeypatch.setattr(nodes.sampling, "sampling_settings", lambda _: {"lq_noise_scale": 0.1, "lq_noise_type": "ddpm"})
+    monkeypatch.setattr(nodes.sampling, "sample", lambda _, x, *_args: x)
+    run = nodes._SRRun(model, vae, lu, {"dit": 1}, None, module_offload=offload)
+    resident = ["encoder", "decoder"] if split else ["encoder"]
+    assert events == (resident if offload else [])
+    events.clear()
+    monkeypatch.setattr(run, "decode", lambda x, _: x)
+    out = run.tiles([1, 2], lambda _: torch.zeros(1, 1), seed=42, num_steps=2, tiles_batch_size=1)
+    assert len(out) == 2
+    stages = ["lu" if with_lu else "encoder", "dit", "decoder" if split else "encoder"]
+    assert events == (stages * 2 if offload else [])
+    with pytest.raises(InterruptedError), run.stage(model):
+        raise InterruptedError
+    assert events[-1:] == (["dit"] if offload else [])
+
+
+@pytest.mark.parametrize("channels", [256, 512])
+def test_comfy_split_temporal_assets_match_native_kvae(channels):
+    filename = f"t4hw16ch{channels}"
+    assets = COMFYUI_PACK_DIR / "kandinsky6_vsr/runtime/core/components/split_vae/assets"
+    original = COMFYUI_PACK_DIR.parent / "src/kandinsky_sr/core/components/split_vae/assets"
+    assert (assets / f"{filename}.pt").read_bytes() == (original / f"{filename}.pt").read_bytes()
+    actual = json.loads((assets / f"{filename}.json").read_text())
+    reference = json.loads((original / f"{filename}.json").read_text())
+    for key in ("source_weights_sha256", "source_weights_bf16_sha256"):
+        assert actual[key] == reference[key]
+
+
+def test_comfy_split_eager_roundtrip_without_compile():
+    with mock.patch.object(torch, "compile", side_effect=AssertionError("unexpected compile")):
+        split = importlib.import_module("kandinsky6_vsr.runtime.core.components.split_vae")
+        params = dict(
+            ch=16, ch_mult=(0.125, 1, 2, 4, 8), z_channels=8, temporal_compress_start_level=1, padding_mode="zeros"
+        )
+        with mock.patch.object(split.SplitVAE, "init_from_ckpt"):
+            codec = split.SplitEagerKVAE(params, dict(params, out_ch=3, norm_type="rms_norm"), "unused")
+        codec.to_empty(device="cpu")
+        for p in codec.parameters():
+            torch.nn.init.uniform_(p, -0.02, 0.02)
+        with torch.inference_mode():
+            pixels = torch.randn(1, 3, 9, 32, 48)
+            latent, segments = codec.encode(pixels)
+            assert segments is None
+            assert latent.shape == (1, 8, 3, 2, 3)
+            decoded = codec.decode(latent).sample
+            assert decoded.shape == pixels.shape
+            assert torch.isfinite(decoded).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton encoder kernel requires CUDA")
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("channels", [16, 128, 256, 1024])
+def test_split_encoder_fused_norm_matches_reference(channels, bias):
+    pytest.importorskip("triton")
+    split = importlib.import_module("kandinsky6_vsr.runtime.core.components.split_vae.split_kvae")
+    norm = split.SplittedRMSNorm(channels, bias=bias).to(device="cuda", dtype=torch.bfloat16)
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    with torch.inference_mode():
+        x = torch.randn(1, channels, 3, 7, 18, device="cuda", dtype=torch.bfloat16, generator=generator)
+        x = x.contiguous(memory_format=torch.channels_last_3d)[..., ::2]
+        x[:, :, 0, 0, 0] = 0
+        norm.gamma.uniform_(-1, 1, generator=generator)
+        if bias:
+            norm.bias.uniform_(-1, 1, generator=generator)
+        original = x.clone()
+        ref = torch.nn.functional.normalize(x, dim=1, eps=norm.eps) * norm.scale * norm.gamma
+        if bias:
+            ref = ref + norm.bias
+        expected = torch.nn.functional.silu(ref)
+        actual = norm.normalize(x)
+        assert actual.is_contiguous(memory_format=torch.channels_last_3d)
+        torch.testing.assert_close(x, original, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=0.016, atol=0.008)
