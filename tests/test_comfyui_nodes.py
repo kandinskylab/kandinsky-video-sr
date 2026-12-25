@@ -369,11 +369,15 @@ def test_single_device_context_parallel_remains_a_noop(native, monkeypatch):
     assert native.distributed._conv_split(image, dim=2, kernel_size=3) is image
 
 
-def test_split_eager_loader_uses_bundle_and_preserves_old_defaults(native, monkeypatch, tmp_path):
+@pytest.mark.parametrize("low_vram_conv", [False, True])
+def test_split_eager_loader_uses_bundle_and_preserves_old_defaults(native, monkeypatch, tmp_path, low_vram_conv):
     nodes = native.nodes
     options = nodes.Kandinsky6SRVAELoader.INPUT_TYPES()["optional"]["vae_backend"]
     assert options[0] == ["eager", "split_eager"]
     assert options[1]["default"] == "eager"
+    assert nodes.Kandinsky6SRVAELoader.INPUT_TYPES()["optional"]["low_vram_conv"][1]["default"] is False
+    with pytest.raises(ValueError, match="split_eager"):
+        nodes.Kandinsky6SRVAELoader().load_vae("unused", low_vram_conv=True)
     assert nodes.Kandinsky6VSRUpscale.INPUT_TYPES()["optional"]["module_offload"][1]["default"] is False
     path = tmp_path / "diffusion_pytorch_model.safetensors"
     path.touch()
@@ -390,8 +394,9 @@ def test_split_eager_loader_uses_bundle_and_preserves_old_defaults(native, monke
         mock.patch.object(torch, "compile", side_effect=AssertionError("unexpected compile")),
         mock.patch("kandinsky6_vsr.runtime.core.components.split_vae.SplitEagerKVAE", return_value=codec) as build,
     ):
-        (loaded,) = nodes.Kandinsky6SRVAELoader().load_vae(path.name, "split_eager")
-    build.assert_called_once_with(arch.encoder_params, arch.decoder_params, str(path))
+        options = {"low_vram_conv": True} if low_vram_conv else {}
+        (loaded,) = nodes.Kandinsky6SRVAELoader().load_vae(path.name, "split_eager", **options)
+    build.assert_called_once_with(arch.encoder_params, arch.decoder_params, str(path), low_vram_conv=low_vram_conv)
     assert loaded.patcher.model is codec.vae.encoder
     assert loaded.decoder_patcher.model is codec.vae.decoder
     assert loaded.scaling_factor == arch.scaling_factor
@@ -451,14 +456,20 @@ def test_comfy_split_temporal_assets_match_native_kvae(channels):
         assert actual[key] == reference[key]
 
 
-def test_comfy_split_eager_roundtrip_without_compile():
+@pytest.mark.parametrize("low_vram_conv", [False, True])
+def test_comfy_split_eager_roundtrip_without_compile(low_vram_conv):
     with mock.patch.object(torch, "compile", side_effect=AssertionError("unexpected compile")):
         split = importlib.import_module("kandinsky6_vsr.runtime.core.components.split_vae")
         params = dict(
             ch=16, ch_mult=(0.125, 1, 2, 4, 8), z_channels=8, temporal_compress_start_level=1, padding_mode="zeros"
         )
         with mock.patch.object(split.SplitVAE, "init_from_ckpt"):
-            codec = split.SplitEagerKVAE(params, dict(params, out_ch=3, norm_type="rms_norm"), "unused")
+            codec = split.SplitEagerKVAE(
+                params, dict(params, out_ch=3, norm_type="rms_norm"), "unused", low_vram_conv=low_vram_conv
+            )
+        assert codec.vae.encoder.conv_in.low_vram_conv is low_vram_conv
+        assert codec.vae.decoder.conv_out.low_vram_conv is low_vram_conv
+        assert codec.vae.decoder.up[1].upsample.low_vram_conv is low_vram_conv
         codec.to_empty(device="cpu")
         for p in codec.parameters():
             torch.nn.init.uniform_(p, -0.02, 0.02)
@@ -496,3 +507,63 @@ def test_split_encoder_fused_norm_matches_reference(channels, bias):
         assert actual.is_contiguous(memory_format=torch.channels_last_3d)
         torch.testing.assert_close(x, original, rtol=0, atol=0)
         torch.testing.assert_close(actual, expected, rtol=0.016, atol=0.008)
+
+
+@pytest.mark.parametrize("module", ["split_kvae", "split_decoder"])
+@pytest.mark.parametrize("stride,frames", [(1, 1), (1, 2), (1, 15), (2, 18), (2, 19)])
+@pytest.mark.parametrize("padding", ["zeros", "replicate"])
+def test_split_conv_preserves_context_at_every_boundary(monkeypatch, module, stride, frames, padding):
+    package = "kandinsky6_vsr.runtime.core.components.split_vae"
+    ops = importlib.import_module(f"{package}.causal_conv")
+    layer = importlib.import_module(f"{package}.{module}").CausalConv3D(
+        3, 5, 3, stride=(stride, 1, 1), padding_mode=padding
+    )
+    x = torch.randn(2, 3, frames, 6, 14)[..., ::2]
+    original = x.clone()
+    monkeypatch.setattr(ops, "block_frames", lambda _: 4)
+    with torch.inference_mode():
+        expected = layer(x)
+        layer.low_vram_conv = True
+        with mock.patch.object(layer.conv, "forward", wraps=layer.conv.forward) as calls:
+            actual = layer(x)
+        if frames > 2:
+            assert calls.call_count > 2
+            assert all(call.args[0].size(2) <= 3 + 3 * stride for call in calls.call_args_list)
+    torch.testing.assert_close(actual, expected)
+    assert torch.equal(original, x)
+    assert actual.is_contiguous(memory_format=torch.channels_last_3d)
+
+
+def test_split_spatial_upsample_matches_whole_clip(monkeypatch):
+    decoder = importlib.import_module("kandinsky6_vsr.runtime.core.components.split_vae.split_decoder")
+    layer = decoder.SplitPXSUpsample(4, False, padding_mode="zeros")
+    x = torch.randn(1, 4, 9, 4, 7)
+    original = x.clone()
+    monkeypatch.setattr(decoder, "block_frames", lambda _: 4)
+    with torch.inference_mode():
+        expected = layer(x)
+        layer.low_vram_conv = True
+        actual = layer(x)
+    torch.testing.assert_close(actual, expected)
+    assert torch.equal(original, x)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton decoder kernel requires CUDA")
+@pytest.mark.parametrize("out_channels", [16, 32])
+def test_split_decoder_reuse_preserves_shortcut(out_channels):
+    pytest.importorskip("triton")
+    decoder = importlib.import_module("kandinsky6_vsr.runtime.core.components.split_vae.split_decoder")
+    layer = decoder.SplitResnetBlock3D(32, out_channels, zq_ch=8, padding_mode="zeros").to("cuda", torch.bfloat16)
+    with torch.inference_mode():
+        x = torch.randn(1, 32, 9, 8, 8, device="cuda", dtype=torch.bfloat16).contiguous(
+            memory_format=torch.channels_last_3d
+        )
+        z = torch.randn(1, 8, 3, 2, 2, device="cuda", dtype=torch.bfloat16)
+        original = x.clone()
+        expected = layer(x, z)
+        layer.conv1.low_vram_conv = True
+        assert torch.equal(layer(x, z), expected)
+        assert torch.equal(x, original)
+        assert torch.equal(layer(x, z, reuse_input=True), expected)
+        if out_channels == 32:
+            assert torch.equal(x, original)

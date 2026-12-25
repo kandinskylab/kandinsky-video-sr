@@ -62,10 +62,14 @@ def launch_encoder_norm(x, gamma, bias, eps, scale):
 
 
 def launch_fused_norm(x, gamma, bias, projected_y, projected_b, origin, full_hw,
-                      eps, scale, activation):
+                      eps, scale, activation, *, inplace=False):
     n, c, t, h, w = x.shape
-    output = torch.empty((n, c, t, h, w), device=x.device, dtype=x.dtype,
-                         memory_format=torch.channels_last_3d)
+    # Each program reads and writes disjoint pixels. The output uses dense NDHWC offsets.
+    if inplace and not torch.is_grad_enabled() and x.is_contiguous(memory_format=torch.channels_last_3d):
+        output = x
+    else:
+        output = torch.empty((n, c, t, h, w), device=x.device, dtype=x.dtype,
+                             memory_format=torch.channels_last_3d)
     block_c = triton.next_power_of_2(c)
     block_p = min(32, max(1, 2048 // block_c))
     # Triton specializes away all modulation and its indexing for the encoder.

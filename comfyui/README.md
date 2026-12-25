@@ -126,3 +126,21 @@ Module offload also works with `eager`. Use a ComfyUI version with
 Avoid `--highvram` and `--gpu-only`. Offloading frees inactive weights.
 The active codec still needs memory for intermediate tensors, so longer clips
 can exceed the available VRAM even with a tile batch size of 1.
+
+### Large convolution buffers
+
+For long clips, select `split_eager` in **Kandinsky6 SR VAE Loader** and enable
+`low_vram_conv` (off by default). This setting limits temporary activations.
+You can also turn on `module_offload` in **Kandinsky6 SR Upscale** to reduce
+the memory used by weights.
+
+The encoder and decoder split large convolutions along time. Each block reads
+the preceding frames required by the kernel. Only the beginning of the clip
+uses temporal padding. The decoder also processes spatial upsampling in blocks
+and reuses temporary buffers after computing the residual projection.
+
+In an H100 test with a GGUF Q8_0 test loader and module offload, enabling this
+option reduced peak PyTorch allocation from 16.93 to 14.57 GiB for 169 frames
+at 960×544 upscaled by ×2. Runtime can vary and BF16 rounding can change pixel
+values slightly. The allocator and CUDA need additional memory. With Dynamic
+VRAM and cudaMallocAsync, total GPU usage still reached 18.00 GiB.

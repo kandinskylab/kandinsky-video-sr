@@ -7,7 +7,7 @@ from .vae_conditioning import modulate_
 
 
 def fused_spatial_norm(x, gamma, bias, projected_y, projected_b, origin, full_hw,
-                       *, eps, scale, activation="none"):
+                       *, eps, scale, activation="none", inplace=False):
     if activation not in ("none", "silu", "native"):
         raise ValueError(f"Unknown fused activation: {activation}")
     if torch.is_grad_enabled() and (any(value.requires_grad for value in
@@ -17,7 +17,7 @@ def fused_spatial_norm(x, gamma, bias, projected_y, projected_b, origin, full_hw
     if x.is_cuda:
         from .vae_fused_norm_kernel import launch_fused_norm
         return launch_fused_norm(x, gamma, bias, projected_y, projected_b, origin, full_hw,
-                                 eps, scale, activation)
+                                 eps, scale, activation, inplace=inplace)
     output = F.normalize(x, dim=1, eps=eps)
     output.mul_(scale).mul_(gamma[None])
     if bias is not None:

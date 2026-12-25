@@ -8,6 +8,7 @@ import torch
 from torch import nn, Tensor
 from torch.nn import functional as F
 
+from .causal_conv import block_frames, convolve_tail
 from .vae_fused_norm import fused_spatial_norm
 from .vae_resize import spatial_nearest_2x, temporal_nearest_2x, require_channels_last_3d
 
@@ -35,6 +36,8 @@ def configure_decoder_layout(decoder, enabled):
 
 
 class CausalConv3D(nn.Module):
+    low_vram_conv = False
+
     def __init__(self, c_in: int, c_out: int, k_size: Union[int, Tuple[int, int, int]],
                  stride: Tuple[int, int, int] = (1,1,1), dilation: Tuple[int, int, int] = (1,1,1),
                  padding_mode: str = "replicate", **kwargs):
@@ -75,7 +78,10 @@ class CausalConv3D(nn.Module):
             output[:, :, :self.offset_out] = self.conv(padding_poisoned)
 
         if self.offset_out < output.size(2):
-            output[:, :, self.offset_out:] = self.conv(x[:, :, self.offset_in:])
+            if self.low_vram_conv:
+                convolve_tail(self.conv, x[:, :, self.offset_in:], output[:, :, self.offset_out:])
+            else:
+                output[:, :, self.offset_out:] = self.conv(x[:, :, self.offset_in:])
 
         return require_channels_last_3d(output) if self.preserve_layout else output
 
@@ -117,7 +123,7 @@ class SplitSpatialNorm3D(nn.Module):
         return fused_spatial_norm(
             x, self.norm_layer.gamma, self.norm_layer.bias, self.conv_y(z), self.conv_b(z),
             origin, full_hw, eps=self.norm_layer.eps, scale=self.norm_layer.scale,
-            activation=activation)
+            activation=activation, inplace=inplace)
 
 
 class SplitResnetBlock3D(nn.Module):
@@ -138,14 +144,16 @@ class SplitResnetBlock3D(nn.Module):
         else:
             self.nin_shortcut = nn.Identity()
 
-    def forward(self, x: Tensor, z, origin=(0, 0), full_hw=None) -> Tensor:
+    def forward(self, x: Tensor, z, origin=(0, 0), full_hw=None, *, reuse_input=False) -> Tensor:
         if self.preserve_layout:
             x, z = require_channels_last_3d(x), require_channels_last_3d(z)
         full_hw = (x.shape[-2], x.shape[-1]) if full_hw is None else (full_hw[0], full_hw[1])
         shortcut = self.nin_shortcut(x)
         if self.preserve_layout:
             shortcut = require_channels_last_3d(shortcut)
-        h = self.norm1(x, z, origin, full_hw, activation="silu")
+        # Only a fresh upsample can be reused, and an identity shortcut still needs x.
+        reuse = reuse_input and self.conv1.low_vram_conv and not isinstance(self.nin_shortcut, nn.Identity)
+        h = self.norm1(x, z, origin, full_hw, activation="silu", inplace=reuse)
         h = self.conv1(h)
         h = self.norm2(h, z, origin, full_hw, activation="silu")
         h = self.conv2(h)
@@ -154,6 +162,8 @@ class SplitResnetBlock3D(nn.Module):
 
 
 class SplitPXSUpsample(nn.Module):
+    low_vram_conv = False
+
     def __init__(self, c_in: int, compress_time: bool, padding_mode=None):
         super().__init__()
         self.preserve_layout = False
@@ -175,8 +185,11 @@ class SplitPXSUpsample(nn.Module):
         if self.preserve_layout:
             x = require_channels_last_3d(x)
 
-        x.add_(self.spatial_conv(x))
-        x.copy_(self.linear(x))
+        # Both convolutions have temporal kernel size one.
+        parts = x.split(block_frames(x), dim=2) if self.low_vram_conv and not torch.is_grad_enabled() else (x,)
+        for part in parts:
+            part.add_(self.spatial_conv(part))
+            part.copy_(self.linear(part))
         return x
 
     def forward(self, x):
@@ -292,7 +305,7 @@ class SplitDecoder3D(nn.Module):
         h = self.up[3].block[2](h, z)
         h = self.up[3].upsample(h)
 
-        h = self.up[2].block[0](h, z)
+        h = self.up[2].block[0](h, z, reuse_input=True)
         h = self.up[2].block[1](h, z)
         h = self.up[2].block[2](h, z)
 
@@ -372,7 +385,7 @@ class SplitDecoder3D(nn.Module):
             h, z = require_channels_last_3d(h), require_channels_last_3d(z)
         h = self.up[2].upsample(h)
         origin, full_hw, crop = steps[0]
-        h = self.up[1].block[0](h, z, origin, full_hw)
+        h = self.up[1].block[0](h, z, origin, full_hw, reuse_input=True)
         h = h[..., crop[0]:crop[1], crop[2]:crop[3]]
         origin, full_hw, crop = steps[1]
         h = self.up[1].block[1](h, z, origin, full_hw)
@@ -382,7 +395,7 @@ class SplitDecoder3D(nn.Module):
         h = h[..., crop[0]:crop[1], crop[2]:crop[3]]
         h = self.up[1].upsample(h)
         origin, full_hw, crop = steps[3]
-        h = self.up[0].block[0](h, z, origin, full_hw)
+        h = self.up[0].block[0](h, z, origin, full_hw, reuse_input=True)
         return h[..., crop[0]:crop[1], crop[2]:crop[3]]
 
     def piece_4(self, h, z):

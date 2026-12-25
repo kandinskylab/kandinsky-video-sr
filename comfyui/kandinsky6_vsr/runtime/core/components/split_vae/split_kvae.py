@@ -12,6 +12,7 @@ from torch import Tensor
 
 from safetensors.torch import load_file as safetensors_load_file
 
+from .causal_conv import convolve_tail
 from .split_decoder import SplitDecoder3D, configure_decoder_layout
 
 
@@ -98,6 +99,8 @@ def get_context(x: torch.Tensor) -> Dict:
 
 
 class CausalConv3D(nn.Module):
+    low_vram_conv = False
+
     def __init__(self, c_in: int, c_out: int, k_size: Union[int, Tuple[int, int, int]],
                  stride: Tuple[int, int, int] = (1,1,1), dilation: Tuple[int, int, int] = (1,1,1),
                  padding_mode: str = "replicate", **kwargs):
@@ -136,7 +139,10 @@ class CausalConv3D(nn.Module):
             output[:, :, :self.offset_out] = self.conv(padding_poisoned)
 
         if self.offset_out < output.size(2):
-            output[:, :, self.offset_out:] = self.conv(x[:, :, self.offset_in:])
+            if self.low_vram_conv:
+                convolve_tail(self.conv, x[:, :, self.offset_in:], output[:, :, self.offset_out:])
+            else:
+                output[:, :, self.offset_out:] = self.conv(x[:, :, self.offset_in:])
 
         return output
 
@@ -226,7 +232,8 @@ class EffEncoderResnetBlock3D(nn.Module):
         y = self.norm2.normalize(y)
         y = self.conv2(y)
 
-        return y + self.nin_shortcut(x)
+        shortcut = self.nin_shortcut(x)
+        return y.add_(shortcut) if self.conv2.low_vram_conv else y + shortcut
 
 
 class SplitEncoder3D(nn.Module):
@@ -377,6 +384,7 @@ class SplitEncoder3D(nn.Module):
                 Wjl, Wjr, Wj2l, Wj2r = Wj * j + offset_l, Wj * j + Wj + offset_r, Wj2 * j, Wj2 * j + Wj2
                 y = self.piece_1(x[[0], :, :, Hil:Hir, Wjl:Wjr])
                 z[0, :, :, Hi2l:Hi2r, Wj2l:Wj2r] = y[:, :, :, offset_h:Hi2 + offset_h, offset_w:Wj2 + offset_w]
+                del y
         x = self.piece_1a(z)
         x = self.piece_2(x)
         return x

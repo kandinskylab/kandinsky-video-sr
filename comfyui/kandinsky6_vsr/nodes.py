@@ -226,6 +226,13 @@ class Kandinsky6SRVAELoader:
                     ["eager", "split_eager"],
                     {"default": "eager", "tooltip": "Split KVAE tiles spatially and requires Triton on CUDA."},
                 ),
+                "low_vram_conv": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Split eager only. Run large convolutions in temporal blocks to save VRAM.",
+                    },
+                ),
             },
         }
 
@@ -234,7 +241,9 @@ class Kandinsky6SRVAELoader:
     FUNCTION = "load_vae"
     CATEGORY = CATEGORY
 
-    def load_vae(self, kvae_checkpoint, vae_backend="eager"):
+    def load_vae(self, kvae_checkpoint, vae_backend="eager", low_vram_conv=False):
+        if low_vram_conv and vae_backend != "split_eager":
+            raise ValueError("low_vram_conv requires vae_backend=split_eager.")
         path = _resolve_model_file(kvae_checkpoint, "KVAE checkpoint")
         from omegaconf import OmegaConf  # noqa: PLC0415 - imported with the codec
 
@@ -269,7 +278,7 @@ class Kandinsky6SRVAELoader:
 
             if torch.device(load_device).type == "cuda" and importlib.util.find_spec("triton") is None:
                 raise RuntimeError("split_eager requires Triton on CUDA. Install Triton or select eager.")
-            vae = SplitEagerKVAE(encoder, decoder, str(path))
+            vae = SplitEagerKVAE(encoder, decoder, str(path), low_vram_conv=low_vram_conv)
         elif vae_backend == "eager":
             vae = CachedCausalVAE(encoder_conf=encoder, decoder_conf=decoder)
             vae.init_from_ckpt(str(path))
