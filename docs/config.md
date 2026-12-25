@@ -72,6 +72,9 @@ for exact timings and peak memory use.
 | `torch` | whole | `torch.compile` per block | long | close to `split_eager` | high, grows with the tile | `decode_spatial_splits` or `decode_segment_frames` |
 | [`magi`](benchmarks.md#magicompiler-kvae) | whole | MagiCompiler static graphs | about 1.5 min longer | close to `split_eager` | nearly double at both scales | existing MagiCompiler setups with ample VRAM |
 
+- For BF16 CUDA inference without autocast, the `split_eager` encoder fuses RMSNorm, scaling and
+  SiLU in one Triton kernel. The CLI and Python API enable it automatically. Rounding can change
+  pixel values slightly. The compiled `split` backend keeps the original PyTorch operations.
 - `split_eager` and `split` tile the decoder themselves, so they force `decode_spatial_splits` to 1 and ignore
   `decode_segment_frames`.
 - When a clip needs more than four encoder tiles, `split_eager` and `split` keep 32 input pixels on

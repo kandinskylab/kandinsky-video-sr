@@ -23,6 +23,7 @@ from kandinsky_sr.core.components.split_vae.split_kvae import (
     get_n_tile_log,
     read_kvae_state,
 )
+from kandinsky_sr.core.components.split_vae.vae_fused_norm import fused_spatial_norm
 
 _PIXEL_MIDPOINT = 128.0
 
@@ -315,3 +316,77 @@ def test_each_split_sr_vae_keeps_its_own_compile_choice() -> None:
     eager_calls = [("encode", False), ("decode", False)]
     assert seen == compiled_calls + eager_calls + compiled_calls
     assert compile_switch.SplitCompileState.enabled is True
+
+
+def test_encoder_norm_keeps_autograd() -> None:
+    layer = split_kvae.SplittedRMSNorm(16, bias=True)
+    x = torch.randn(1, 16, 2, 3, 5, requires_grad=True)
+    with compile_switch.split_compile_mode(False):
+        layer.normalize(x).sum().backward()
+    for tensor in (x, layer.gamma, layer.bias):
+        assert tensor.grad is not None
+        assert torch.isfinite(tensor.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires CUDA")
+@pytest.mark.parametrize("channels", [16, 128, 256, 1024])
+@pytest.mark.parametrize("bias", [False, True])
+def test_encoder_fused_norm_matches_pytorch(channels: int, bias: bool) -> None:
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 requires a compatible CUDA device")
+    layer = split_kvae.SplittedRMSNorm(channels, bias=bias).to(device="cuda", dtype=torch.bfloat16)
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    with torch.inference_mode(), compile_switch.split_compile_mode(False):
+        x = torch.randn(1, channels, 3, 7, 18, generator=generator, device="cuda", dtype=torch.bfloat16)
+        x = x.contiguous(memory_format=torch.channels_last_3d)[..., ::2]
+        x[:, :, 0, 0, 0] = 0
+        layer.gamma.uniform_(-1, 1, generator=generator)
+        if bias:
+            layer.bias.uniform_(-1, 1, generator=generator)
+        original = x.clone()
+        ref = nn.functional.normalize(x, dim=1, eps=layer.eps) * layer.scale * layer.gamma
+        if bias:
+            ref = ref + layer.bias
+        expected = nn.functional.silu(ref)
+        actual = layer.normalize(x)
+        assert actual.is_contiguous(memory_format=torch.channels_last_3d)
+        torch.testing.assert_close(x, original, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=0.016, atol=0.008)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires CUDA")
+def test_decoder_norm_still_modulates_with_latents() -> None:
+    gen = torch.Generator().manual_seed(42)
+    x = torch.randn(1, 16, 3, 4, 6, generator=gen)
+    gamma = torch.rand(16, 1, 1, 1, generator=gen)
+    y = torch.randn(1, 16, 2, 2, 3, generator=gen)
+    b = torch.randn(1, 16, 2, 2, 3, generator=gen)
+
+    def norm(x, gamma, y, b):
+        return fused_spatial_norm(x, gamma, None, y, b, (0, 0), (4, 6), eps=1e-5, scale=4.0, activation="silu")
+
+    with torch.inference_mode():
+        expected = norm(x, gamma, y, b)
+        actual = norm(x.cuda(), gamma.cuda(), y.cuda(), b.cuda())
+        torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires CUDA")
+def test_only_eager_bf16_inference_uses_fused_encoder_norm(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 requires a compatible CUDA device")
+    from kandinsky_sr.core.components.split_vae import vae_fused_norm_kernel  # noqa: PLC0415 - Triton needs CUDA
+
+    layer = split_kvae.SplittedRMSNorm(16).to(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(1, 16, 2, 4, 5, device="cuda", dtype=torch.bfloat16)
+    marker = torch.full_like(x, torch.nan)
+    monkeypatch.setattr(vae_fused_norm_kernel, "launch_encoder_norm", lambda *_: marker)
+    with compile_switch.split_compile_mode(False):
+        assert layer.normalize(x).requires_grad
+        with torch.inference_mode():
+            assert layer.normalize(x) is marker
+            assert layer.normalize(x.float()) is not marker
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                assert layer.normalize(x) is not marker
+    with torch.inference_mode(), compile_switch.split_compile_mode(True):
+        assert torch.isfinite(layer.normalize(x)).all()
