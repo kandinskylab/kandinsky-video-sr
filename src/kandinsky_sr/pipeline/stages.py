@@ -46,6 +46,7 @@ from kandinsky_sr.pipeline.sr_pipeline import (
     latent_tile_grid_from_pixel_grid,
     upscale_lr_latent_tile,
 )
+from kandinsky_sr.pipeline.vae_offload import use_vae, vae_names
 
 StageCallback = Callable[[str], Any]
 
@@ -374,7 +375,7 @@ def run_stages(  # noqa: PLR0913
     # Pixel-input tiles need a VAE encode first. Do it before bringing DiT
     # weights to CUDA; prepare_latents can then consume exactly the same latent.
     if lq_latents is None and lq_videos is not None:
-        with _stage_context(stage, "vae_encode"), offload.use("vae"):
+        with _stage_context(stage, "vae_encode"), use_vae(offload, vae, "encoder"):
             lq_latents = _encode_lq_videos(lq_videos, vae, device)
         n_samples = len(lq_videos)
         lq_videos = None
@@ -429,7 +430,7 @@ def run_stages(  # noqa: PLR0913
 
     # Only the denoised activation crosses this boundary; DiT weights have
     # been restored before decoder allocation. No nested offload contexts.
-    with _stage_context(stage, "vae_decode"), offload.use("vae"):
+    with _stage_context(stage, "vae_decode"), use_vae(offload, vae, "decoder"):
         return vae_decode(
             vae=vae,
             latent_visual=latent_visual,
@@ -572,7 +573,7 @@ def _run_tile_batches(  # noqa: PLR0913
         else:
             if _sampler_accepts_stage(sampler):
                 kwargs["stage"] = stage
-            with offload.use("dit", "vae"):
+            with offload.use("dit", *vae_names(sr_components.vae)):
                 outputs.extend(_as_tiles(sampler(**kwargs)))
             if chunk_progress is not None:
                 chunk_progress(progress_steps)

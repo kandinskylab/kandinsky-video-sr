@@ -50,6 +50,7 @@ from kandinsky_sr.pipeline.progress import CompositeProgress, ProgressReporter, 
 from kandinsky_sr.pipeline.source_padding import SourcePadding, source_padding
 from kandinsky_sr.pipeline.tile_grid import compute_tile_grid_even
 from kandinsky_sr.pipeline.upscale_utils import pre_upscale_video, resolve_scale_request
+from kandinsky_sr.pipeline.vae_offload import use_vae, vae_names
 
 VAE_SPATIAL_FACTOR = int(_sr_constants.VAE_SPATIAL_FACTOR)
 
@@ -65,7 +66,8 @@ def _release_sr_modules_after_call(function):
         try:
             return function(self, *args, **kwargs)
         finally:
-            self.offload.release("dit", "vae", "latent_upscaler")
+            lu_names = ("latent_upscaler",) if self.latent_upscaler is not None else ()
+            self.offload.release("dit", *vae_names(self.vae), *lu_names)
 
     return wrapped
 
@@ -659,7 +661,7 @@ class Kandinsky6SRPipeline:
         if not latent_input and has_latent_upscaler:
             # Pixel input, including the KVAE bridge's decoded source latent,
             # is encoded with the SR VAE before latent upscaling.
-            with self.offload.use("vae"):
+            with use_vae(self.offload, self.vae, "encoder"):
                 if batch_size == 1:
                     samples = [encode_lq_video_to_lr_latent(samples[0], self.vae, self.device)]
                 else:

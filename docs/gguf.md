@@ -77,11 +77,21 @@ Peak VRAM is the peak PyTorch allocation on the second call. It includes model w
 | GGUF Q8_0 | 8.87 GiB | 21.9 GiB | 120 / 210 s | 37.4 / 124.4 s |
 | GGUF Q8_0 with module offload | 0.03 GiB | 16.3 GiB | 179 / 377 s | 88.2 / 286.8 s |
 
-**Module offload** is available through the native Python API. Pass an
-[`OffloadHandle`](../src/kandinsky_sr/core/utils/offload.py) to `load_sr_pipeline(..., offload=...)`.
-The pipeline registers `dit`, `vae` and `latent_upscaler`. The measured handle moved each stage
-between CPU and GPU for every tile. The CLI has no offload flag.
-
+The offload row used the earlier implementation, which moved the entire KVAE for each stage.
 The first run includes model loading and compilation with empty caches. The next run reuses the process.
 See [output quality](benchmarks.md#output-quality) for the comparison with BF16 and
 [all benchmarks](benchmarks.md#results) for the compiled KVAE and Diffusers results.
+
+## Module offload
+
+In the native Python API, pass an
+[`OffloadHandle`](../src/kandinsky_sr/core/utils/offload.py) to `load_sr_pipeline(..., offload=...)`.
+With `module` or `block` offload, the handle must accept `vae_encoder` and `vae_decoder`
+alongside `dit` and the optional `latent_upscaler`. The native pipeline loads one KVAE half
+at a time for `torch`, `eager`, `split` and `split_eager`. Magi keeps the single `vae` registration.
+Custom samplers can access both halves together. The CLI has no offload flag.
+
+On one H100, a separate ×2 test with GGUF Q8_0, `split_eager` and Flex processed 169 frames
+at 960×544 and returned 1920×1088. Loading the encoder and decoder separately reduced peak
+PyTorch allocation from **20.52 to 17.79 GiB** on the first call. The output frames matched
+bit for bit. Encoding alone exceeded 16 GiB.
