@@ -17,10 +17,12 @@ _MODEL_DIRS = {"diffusion_models", "text_encoders", "vae", "audio_vae"}
 _MIN_HF_URL_PARTS = 5  # owner/repo/resolve/main/file
 
 
-def model_plan(workflows: Path) -> list[dict[str, str]]:
+def model_plan(workflows: Path, variant: str = "diffusers") -> list[dict[str, str]]:
     entries = {}
     for workflow in sorted(workflows.glob("*.json")):
         graph = json.loads(workflow.read_text(encoding="utf-8"))
+        if graph.get("extra", {}).get("kandinsky6_variant", "diffusers") != variant:
+            continue
         for node in graph["nodes"]:
             for field in ("models", "kandinsky6_required_files"):
                 for item in node.get("properties", {}).get(field, []):
@@ -95,7 +97,14 @@ def download_error(error):
 
 
 def register_routes(routes, package_id, workflows, models_root, extra_roots):
-    plan = model_plan(workflows)
+    plans = {variant: model_plan(workflows, variant) for variant in ("diffusers", "gguf")}
+
+    def selected_plan(request):
+        variant = request.query.get("variant", "diffusers")
+        if variant not in plans:
+            raise web.HTTPBadRequest(text="Unknown Kandinsky6 SR model variant.")
+        return plans[variant]
+
     lock = asyncio.Lock()
 
     @routes.get(f"/{package_id}/models")
@@ -107,7 +116,7 @@ def register_routes(routes, package_id, workflows, models_root, extra_roots):
                         "path": item["directory"] + "/" + item["name"],
                         "ready": existing_model(item, models_root, extra_roots) is not None,
                     }
-                    for item in plan
+                    for item in selected_plan(request)
                 ],
             }
         )
@@ -122,6 +131,7 @@ def register_routes(routes, package_id, workflows, models_root, extra_roots):
             raise web.HTTPBadRequest(text="Invalid JSON confirmation.") from error
         if payload != {"confirm": True}:
             raise web.HTTPBadRequest(text="Explicit download confirmation is required.")
+        plan = selected_plan(request)
         if lock.locked():
             raise web.HTTPConflict(text="A download is already running for this package.")
         async with lock:

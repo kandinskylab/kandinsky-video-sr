@@ -38,11 +38,13 @@ python -m pip install -r ComfyUI/custom_nodes/kandinsky6-sr/requirements.txt
 
 ## Models
 
-Open the bundled workflow and click **Download models** in its setup note,
-or choose **Kandinsky 6 → Kandinsky6 SR — Download models** from the top menu.
+Choose **Kandinsky 6.0 Video Super Resolution** for the standard bundle or
+[**Kandinsky 6.0 Video Super Resolution GGUF**](#gguf-q8_0) for Q8_0.
+Click **Download models** in the workflow's setup note. Each template downloads
+only its own bundle. The **Kandinsky 6** menu also offers both downloads.
 
 The button downloads the VSR DiT, KVAE and both latent-upscaler entries,
-including all required JSON configs. Everything goes into
+including all required JSON configs. The standard bundle goes into
 `ComfyUI/models/diffusion_models/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers/`.
 Existing files and configured extra model paths are reused. Nothing is downloaded
 during extension install or startup. Allow enough disk space for the HF weights.
@@ -50,9 +52,41 @@ during extension install or startup. Allow enough disk space for the HF weights.
 For gated/private models, obtain access and run `hf auth login` on the ComfyUI
 server first.
 
+### GGUF Q8_0
+
+The [GGUF workflow](example_workflows/Kandinsky%206.0%20Video%20Super%20Resolution%20GGUF.json)
+uses **Kandinsky6 SR GGUF Loader** in place of **Load Diffusion Model**. Connect
+its `MODEL` output to `sr_model` on **Kandinsky6 SR Upscale**. The loader keeps
+the transformer block weights packed and dequantizes one projection at a time.
+It uses the `gguf` package included in this extension's requirements. If you
+updated a manual installation, rerun the install command above and restart.
+
+For manual setup, download the [VSR 2.0 GGUF bundle](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF/tree/main)
+under `ComfyUI/models/diffusion_models/` with this layout.
+
+```text
+Kandinsky-6.0-VSR-2.0-distilled2steps-GGUF/
+├── Kandinsky-6.0-VSR-2.0-distilled2steps-Q8_0.gguf
+├── model_index.json
+├── transformer/config.json
+├── scheduler/scheduler_config.json
+├── vae/{config.json,diffusion_pytorch_model.safetensors}
+└── latent_upscaler/{config.json,diffusion_pytorch_model.safetensors}
+```
+
+Select the `.gguf` file in the GGUF loader and the two `.safetensors` files in
+their respective loaders. Keep the configs from the same bundle. The loader
+checks the architecture, transformer config, weight names and dimensions.
+Only the Kandinsky VSR Q8_0 format is supported.
+
+The GGUF template uses sparse NABLA attention, `split_eager`, `low_vram_conv`,
+`module_offload` and a tile batch size of 1. The same settings work with
+the standard DiT. If Triton is unavailable, choose `eager` and turn off
+both `low_vram_conv` and `use_nabla`.
+
 ### Manual downloads
 
-Download these eight files separately if you prefer not to use the button.
+For the standard Diffusers workflow, you can download these eight files separately.
 All destinations below are relative to this folder in your **ComfyUI directory**:
 
 ```text
@@ -85,10 +119,9 @@ it preserves the input video's audio.
 
 For faster inference, try SageAttention: launch ComfyUI with `--use-sage-attention` instead of `--use-flash-attention` (requires `sageattention` in ComfyUI's Python environment and a supported NVIDIA GPU).
 
-Open **Kandinsky 6.0 Video Super Resolution** in ComfyUI's workflow templates,
-select an input video and the three model files, then run:
+Select an input video and the three model files in your template.
 
-- **Load Diffusion Model** → `transformer/diffusion_pytorch_model.safetensors`
+- **Load Diffusion Model** → `transformer/diffusion_pytorch_model.safetensors` or **Kandinsky6 SR GGUF Loader** → the bundle’s `.gguf` file
 - **Kandinsky6 SR VAE Loader** → `vae/diffusion_pytorch_model.safetensors`
 - **Kandinsky6 SR Latent Upscaler Loader** → `latent_upscaler/diffusion_pytorch_model.safetensors`
 
@@ -98,11 +131,14 @@ Frames are resampled toward 24 fps and clipped to at most 361 frames (15 s); aud
 trimmed to match. Use the VSR node's image, frame-rate and audio outputs together,
 as the template does.
 
-`use_nabla` defaults to **off**: VSR uses ComfyUI's selected attention backend
-(including `--use-flash-attention` or `--use-sage-attention`) without NABLA warmup.
-Turn it on to use sparse NABLA attention; its first run compiles kernels and
-subsequent runs reuse them. Compare runtime and output quality for your video.
-DiT and KVAE are not compiled in either mode.
+**NABLA is on by default** in new nodes and both workflow templates. On CUDA,
+`use_nabla=true` runs the model's sparse attention through PyTorch FlexAttention
+with 64-token blocks. The first run compiles attention kernels. The DiT and
+KVAE modules run eagerly.
+
+If you saved a workflow with `use_nabla=false`, enable it in **Kandinsky6 SR
+Upscale** to use NABLA. Leave it off if your system cannot compile the kernels.
+This selects ComfyUI's dense attention backend and can change the output.
 
 ### KVAE and GPU memory
 
@@ -139,8 +175,34 @@ the preceding frames required by the kernel. Only the beginning of the clip
 uses temporal padding. The decoder also processes spatial upsampling in blocks
 and reuses temporary buffers after computing the residual projection.
 
-In an H100 test with a GGUF Q8_0 test loader and module offload, enabling this
-option reduced peak PyTorch allocation from 16.93 to 14.57 GiB for 169 frames
-at 960×544 upscaled by ×2. Runtime can vary and BF16 rounding can change pixel
-values slightly. The allocator and CUDA need additional memory. With Dynamic
-VRAM and cudaMallocAsync, total GPU usage still reached 18.00 GiB.
+For large activations, the encoder and decoder use smaller spatial tiles.
+The decoder switches from a 2×4 to a 4×4 grid for its last two upsampling
+stages when the combined output exceeds 1 GiB. Each tile keeps its spatial
+context and full time axis. Earlier layers still benefit from temporal
+convolution blocks. BF16 rounding can change pixel values slightly.
+
+### Measured GPU memory with NABLA
+
+Start ComfyUI normally. For lower VRAM use with either model, set the following
+options. The GGUF template already enables them.
+
+| Node | Setting |
+|---|---|
+| Kandinsky6 SR VAE Loader | `vae_backend=split_eager`, `low_vram_conv=true` |
+| Kandinsky6 SR Upscale | `use_nabla=true`, `module_offload=true`, `tiles_batch_size=1`, `steps=2` |
+
+Peak GPU memory for VSR 2.0 at 24 fps with the 2x latent upscaler.
+
+| Frames | Input | Output | BF16 | GGUF Q8_0 |
+|---:|---|---|---:|---:|
+| 121 | 960×544 | 1920×1088 | 12.75 GiB | 13.78 GiB |
+| 169 | 960×544 | 1920×1088 | 14.41 GiB | 14.34 GiB |
+
+Measured on Linux with ComfyUI 0.48.0, PyTorch 2.11.0+cu128 and an H100 80 GB
+using default memory management. Each server processed 169 frames first, then
+121 frames. These are single runs. Quantizing the DiT can have little effect
+on peak memory when the decoder runs after the DiT has been offloaded.
+
+We sampled device memory with `nvidia-smi` every 100 ms. Shorter peaks may be
+missed. We haven't tested a physical 16 GB GPU. Other workflows, drivers and
+display use can reduce available VRAM.

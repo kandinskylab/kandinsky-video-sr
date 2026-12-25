@@ -13,6 +13,9 @@ from .vae_fused_norm import fused_spatial_norm
 from .vae_resize import spatial_nearest_2x, temporal_nearest_2x, require_channels_last_3d
 
 
+_LARGE_DECODE_BYTES = 1 << 30
+
+
 class Piece3Plan(NamedTuple):
     input_slice: Tuple[int, int, int, int]
     steps: tuple
@@ -64,22 +67,27 @@ class CausalConv3D(nn.Module):
         output[:, :, self.t_pad:] = x
         return require_channels_last_3d(output) if self.preserve_layout else output
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, residual=None) -> Tensor:
         if self.preserve_layout:
             x = require_channels_last_3d(x)
         out_size = list(x.shape)
         out_size[1] = self.conv.out_channels
         if self.t_stride == 2:
             out_size[2] = (out_size[2] + 1) // 2
-        output = torch.empty(out_size, **get_context(x))
+        output = torch.empty(out_size, **get_context(x)) if residual is None else residual
 
         if self.offset_out > 0:
             padding_poisoned = self.pad(x[:, :, :self.offset_padding])
-            output[:, :, :self.offset_out] = self.conv(padding_poisoned)
+            prefix = output[:, :, :self.offset_out]
+            if residual is None:
+                prefix.copy_(self.conv(padding_poisoned))
+            else:
+                prefix.add_(self.conv(padding_poisoned))
 
         if self.offset_out < output.size(2):
-            if self.low_vram_conv:
-                convolve_tail(self.conv, x[:, :, self.offset_in:], output[:, :, self.offset_out:])
+            if self.low_vram_conv or residual is not None:
+                convolve_tail(self.conv, x[:, :, self.offset_in:], output[:, :, self.offset_out:],
+                              accumulate=residual is not None)
             else:
                 output[:, :, self.offset_out:] = self.conv(x[:, :, self.offset_in:])
 
@@ -155,7 +163,12 @@ class SplitResnetBlock3D(nn.Module):
         reuse = reuse_input and self.conv1.low_vram_conv and not isinstance(self.nin_shortcut, nn.Identity)
         h = self.norm1(x, z, origin, full_hw, activation="silu", inplace=reuse)
         h = self.conv1(h)
-        h = self.norm2(h, z, origin, full_hw, activation="silu")
+        # conv1 owns this buffer. Its unnormalized result has no other consumer.
+        h = self.norm2(h, z, origin, full_hw, activation="silu", inplace=self.conv1.low_vram_conv)
+        # A projected shortcut owns its storage. Add the convolution directly
+        # into it, never into the caller's tensor on an identity path.
+        if reuse and not torch.is_grad_enabled() and h.dtype == shortcut.dtype:
+            return self.conv2(h, residual=shortcut)
         h = self.conv2(h)
         output = h + shortcut
         return require_channels_last_3d(output) if self.preserve_layout else output
@@ -319,8 +332,11 @@ class SplitDecoder3D(nn.Module):
                 T = 2 * T - 1
         channels = self.up[0].block[0].conv2.conv.out_channels
         output = torch.empty((N, channels, T, 4 * H, 4 * W), **get_context(x))
-        for i in range(2):
-            y0, y1 = i * H // 2, (i + 1) * H // 2
+        # The last upsample expands each tile before reducing the channel count.
+        # Keep the five-pixel halo and the entire time axis for every tile.
+        rows = 4 if self.conv_out.low_vram_conv and output.nbytes > _LARGE_DECODE_BYTES else 2
+        for i in range(rows):
+            y0, y1 = i * H // rows, (i + 1) * H // rows
             if y0 == y1:
                 continue
             sy0, sy1 = max(0, y0 - offset), min(H, y1 + offset)

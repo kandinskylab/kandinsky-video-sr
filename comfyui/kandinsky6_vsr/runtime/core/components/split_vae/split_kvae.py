@@ -501,6 +501,10 @@ class SplitVAE(nn.Module):
         # For 4x16x16 with downsample_version=2, channels double at each level
         overlap = exact is not False
         n_tiles_log = get_n_tile_log((T, H, W), self.encoder.ch, overlap)
+        # Halve large encoder tiles in low-VRAM mode. Keep the existing
+        # convolution halos and never trigger additional recursive cuts.
+        if self.encoder.conv_in.low_vram_conv and -1 < n_tiles_log <= 1 and min(H, W) >= 32:
+            n_tiles_log += 1
         if n_tiles_log > 2:
             return self._encode_spatial_halves(x, exact)
 

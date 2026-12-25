@@ -208,7 +208,8 @@ In **ComfyUI Manager**, search the custom node list for `Kandinsky6` and select
 [Kandinsky6 SR](https://registry.comfy.org/nodes/kandinsky6-sr) by `kandinskylab`.
 Choose a numbered release, click **Install** and restart ComfyUI. ComfyUI cannot load the extension from the nightly build.
 
-Open the bundled workflow and click **Download models**. See the [setup guide](comfyui/README.md)
+Open the standard workflow or the [GGUF Q8_0 workflow](comfyui/README.md#gguf-q8_0)
+and click **Download models** in its setup note. See the [setup guide](comfyui/README.md)
 or [download the weights manually](comfyui/README.md#manual-downloads).
 
 ## Required Resources

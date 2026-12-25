@@ -21,11 +21,12 @@ def block_frames(out: Tensor) -> int:
     return 4 * ((frames + 4 * blocks - 1) // (4 * blocks))
 
 
-def convolve_tail(conv: nn.Conv3d, x: Tensor, out: Tensor) -> None:
+def convolve_tail(conv: nn.Conv3d, x: Tensor, out: Tensor, *, accumulate=False) -> None:
     """Fill the frames after the padded prefix, using only views of the original input."""
+    store = Tensor.add_ if accumulate else Tensor.copy_
     block = block_frames(out)
     if block >= out.size(2):
-        out.copy_(conv(x))
+        store(out, conv(x))
         return
     stride = conv.stride[0]
     context = conv.dilation[0] * (conv.kernel_size[0] - 1)
@@ -33,4 +34,4 @@ def convolve_tail(conv: nn.Conv3d, x: Tensor, out: Tensor) -> None:
         stop = min(start + block, out.size(2))
         # Include the receptive field of the first frame from the original clip.
         last = (stop - 1) * stride + context + 1
-        out[:, :, start:stop] = conv(x[:, :, start * stride : last])
+        store(out[:, :, start:stop], conv(x[:, :, start * stride : last]))

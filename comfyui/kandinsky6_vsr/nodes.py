@@ -14,6 +14,7 @@ from pathlib import Path
 
 import comfy.model_management as mm
 import comfy.model_patcher
+import comfy.ops
 import comfy.utils
 import folder_paths
 import torch
@@ -21,6 +22,8 @@ import torch.nn.functional as F  # noqa: N812 - PyTorch convention
 import yaml
 
 from . import sampling
+from .bundle_sampling import attach_bundle_sampling, read_bundle_sampling
+from .gguf_weights import GGUFLinear, load_gguf_weights
 from .nabla import warmup as warmup_nabla
 from .runtime.core.algo.latent_upscaler import (
     latent_upscaler_for_scale,
@@ -42,11 +45,18 @@ from .runtime.pipeline.tile_grid import compute_tile_grid_even
 from .runtime.pipeline.upscale_utils import pre_upscale_video, resolve_scale_request
 from .runtime.pipeline.video_io import clip_to_aligned_frames, resample_to_target_fps
 from .sr_contract import ATTENTION_CONFIG, DIT_CONFIG, RESOLUTIONS, RUN_DEFAULTS, SR_COMMON, TARGET_RESOLUTIONS, VAE
-from .supported_model import is_sr_model
+from .supported_model import SR_IMAGE_MODEL, Kandinsky6SR, is_sr_model
 
 SR_MODEL_DIR = os.path.join(folder_paths.models_dir, "kandinsky6", "sr")
 SR_MODEL_FOLDER = "kandinsky6_sr"
 folder_paths.add_model_folder_path(SR_MODEL_FOLDER, SR_MODEL_DIR)
+
+# Use a private extension filter so Load Diffusion Model never offers GGUF files.
+_GGUF_FOLDER = "kandinsky6_sr_gguf"
+folder_paths.folder_names_and_paths[_GGUF_FOLDER] = (
+    folder_paths.get_folder_paths(SR_MODEL_FOLDER) + folder_paths.get_folder_paths("diffusion_models"),
+    {".gguf"},
+)
 
 CATEGORY = "Kandinsky6 SR"
 SPATIAL_FACTOR = int(VAE["spatial_factor"])
@@ -191,6 +201,40 @@ def _autocast(device):
     return contextlib.nullcontext()
 
 
+class _GGUFOps(comfy.ops.disable_weight_init):
+    Linear = GGUFLinear
+
+
+class Kandinsky6SRGGUFLoader:
+    @classmethod
+    def INPUT_TYPES(cls):  # noqa: N802 - ComfyUI node API
+        return {"required": {"gguf_name": (folder_paths.get_filename_list(_GGUF_FOLDER),)}}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "load_model"
+    CATEGORY = CATEGORY
+    DESCRIPTION = "Load a Kandinsky VSR Q8_0 DiT from a GGUF bundle with transformer and scheduler configs."
+
+    def load_model(self, gguf_name):
+        path = Path(folder_paths.get_full_path_or_raise(_GGUF_FOLDER, gguf_name))
+        transformer = path.parent / "transformer"
+        settings = read_bundle_sampling(transformer)
+        cfg = Kandinsky6SR({"image_model": SR_IMAGE_MODEL, "n_grid": settings.get("n_grid", 1)})
+        dtype = _weight_dtype(mm.get_torch_device())
+        cfg.set_inference_dtype(dtype, None)
+        cfg.custom_operations = _GGUFOps
+        model = cfg.get_model({}, device=torch.device("cpu"))
+        load_gguf_weights(model.diffusion_model, path, transformer, dtype)
+        model.requires_grad_(False).eval()
+        # Packed bytes must stay uint8 during transfers. Use a static patcher
+        # only for this DiT, leaving ComfyUI's global Dynamic VRAM policy intact.
+        patcher = comfy.model_patcher.ModelPatcher(
+            model, load_device=mm.get_torch_device(), offload_device=mm.unet_offload_device()
+        )
+        attach_bundle_sampling(patcher, path, settings=settings)
+        return (patcher,)
+
+
 class K6SRVAE:
     """KVAE of the Kandinsky6 SR stage under ComfyUI model management."""
 
@@ -230,7 +274,7 @@ class Kandinsky6SRVAELoader:
                     "BOOLEAN",
                     {
                         "default": False,
-                        "tooltip": "Split eager only. Run large convolutions in temporal blocks to save VRAM.",
+                        "tooltip": "Split eager only. Use smaller tiles and split large convolutions along time.",
                     },
                 ),
             },
@@ -532,7 +576,7 @@ class Kandinsky6VSRUpscale:
     def INPUT_TYPES(cls):  # noqa: N802 - ComfyUI node API
         return {
             "required": {
-                "sr_model": ("MODEL", {"tooltip": "SR DiT from Load Diffusion Model."}),
+                "sr_model": ("MODEL", {"tooltip": "SR DiT from Load Diffusion Model or Kandinsky6 SR GGUF Loader."}),
                 "sr_vae": ("K6_SR_VAE",),
                 "images": ("IMAGE",),
                 "seed": (
@@ -573,7 +617,7 @@ class Kandinsky6VSRUpscale:
                 "use_nabla": (
                     "BOOLEAN",
                     {
-                        "default": False,
+                        "default": True,
                         "tooltip": (
                             "Enable sparse NABLA attention (compiles kernels on first use). "
                             "Off uses ComfyUI's selected attention backend without NABLA warmup."
@@ -613,7 +657,7 @@ class Kandinsky6VSRUpscale:
         target_resolution="none",
         latent_upscaler=None,
         audio=None,
-        use_nabla=False,
+        use_nabla=True,
         module_offload=False,
     ):
         if scale not in _SCALES:
@@ -679,11 +723,13 @@ class Kandinsky6VSRUpscale:
 
 
 NODE_CLASS_MAPPINGS = {
+    "Kandinsky6SRGGUFLoader": Kandinsky6SRGGUFLoader,
     "Kandinsky6SRVAELoader": Kandinsky6SRVAELoader,
     "Kandinsky6LatentUpscalerLoader": Kandinsky6LatentUpscalerLoader,
     "Kandinsky6VSRUpscale": Kandinsky6VSRUpscale,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "Kandinsky6SRGGUFLoader": "Kandinsky6 SR GGUF Loader",
     "Kandinsky6SRVAELoader": "Kandinsky6 SR VAE Loader",
     "Kandinsky6LatentUpscalerLoader": "Kandinsky6 SR Latent Upscaler Loader",
     "Kandinsky6VSRUpscale": "Kandinsky6 SR Upscale",

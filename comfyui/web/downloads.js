@@ -31,7 +31,8 @@ export async function readEvents(response, onEvent) {
 
 export function registerDownloadUI(packageId, displayName) {
     let dialog = null;
-    const open = async () => {
+    const open = async (variant = "diffusers") => {
+        const query = "?variant=" + encodeURIComponent(variant);
         if (dialog?.isConnected) {
             dialog.showModal();
             return;
@@ -43,7 +44,7 @@ export function registerDownloadUI(packageId, displayName) {
             border: "1px solid var(--border-color, #666)",
         });
         const heading = document.createElement("h2");
-        heading.textContent = displayName + " — Download models";
+        heading.textContent = displayName + (variant === "gguf" ? " — GGUF Q8_0" : " — Diffusers");
         const description = document.createElement("p");
         description.textContent = "Downloads weights and JSON configs to the ComfyUI server. "
             + "Large files: check free disk space. Existing files are reused. "
@@ -65,7 +66,7 @@ export function registerDownloadUI(packageId, displayName) {
         document.body.append(dialog);
         dialog.showModal();
         try {
-            const response = await api.fetchApi("/" + packageId + "/models");
+            const response = await api.fetchApi("/" + packageId + "/models" + query);
             if (!response.ok) throw new Error("Restart ComfyUI to enable model downloads.");
             const plan = await response.json();
             const ready = plan.models.filter((model) => model.ready).length;
@@ -79,7 +80,7 @@ export function registerDownloadUI(packageId, displayName) {
             busy = true;
             download.disabled = close.disabled = true;
             try {
-                const response = await api.fetchApi("/" + packageId + "/download-models", {
+                const response = await api.fetchApi("/" + packageId + "/download-models" + query, {
                     method: "POST", headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ confirm: true }),
                 });
@@ -101,15 +102,19 @@ export function registerDownloadUI(packageId, displayName) {
         };
     };
     const command = packageId + ".download-models";
+    const ggufCommand = command + "-gguf";
     app.registerExtension({
         name: packageId + ".downloads",
-        commands: [{ id: command, label: displayName + " — Download models", function: open }],
-        menuCommands: [{ path: ["Kandinsky 6"], commands: [command] }],
+        commands: [
+            { id: command, label: displayName + " — Download models", function: () => open() },
+            { id: ggufCommand, label: displayName + " — Download GGUF models", function: () => open("gguf") },
+        ],
+        menuCommands: [{ path: ["Kandinsky 6"], commands: [command, ggufCommand] }],
         loadedGraphNode(node) {
             if (node.type !== "MarkdownNote"
                 || node.properties?.kandinsky6_download_package !== packageId
                 || node.widgets?.some((widget) => widget.name === "Download models")) return;
-            node.addWidget("button", "Download models", null, open, { serialize: false });
+            node.addWidget("button", "Download models", null, () => open(node.properties.kandinsky6_variant), { serialize: false });
         },
     });
 }

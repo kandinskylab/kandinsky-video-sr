@@ -6,6 +6,12 @@ Use the [GGUF bundle](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-
 to reduce GPU memory use. The transformer stores its block linear weights in Q8_0. The KVAE and
 latent upscalers stay in BF16. The bundle takes 12.3 GB on disk, down from 17.5 GB.
 
+## ComfyUI
+
+Open **Kandinsky 6.0 Video Super Resolution GGUF** and click **Download models**.
+The [standalone node pack](../comfyui/README.md#gguf-q8_0) loads the Q8_0 transformer
+directly. The CLI and Diffusers installation steps below are optional for ComfyUI users.
+
 ## CLI
 
 Follow the [installation instructions](../README.md#install). The `kandy-sr` CLI finds the
