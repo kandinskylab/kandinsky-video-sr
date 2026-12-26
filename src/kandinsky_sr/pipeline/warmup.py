@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -31,6 +32,7 @@ from kandinsky_sr.pipeline.sr_pipeline import (
     upscale_lr_latent_tile,
 )
 from kandinsky_sr.pipeline.stages import run_stages
+from kandinsky_sr.pipeline.vae_offload import use_vae
 
 
 def silence_symbolic_shape_warnings() -> None:
@@ -157,6 +159,7 @@ def clip_base_resolution(components: Any, source_hw: tuple[int, int]) -> tuple[i
     return _closest_base_resolution(source_hw[0], source_hw[1], int(components.sr_params.visual_size[0]))
 
 
+@torch.no_grad()
 def compile_vae_decode(components: Any, device: int | str, bases: Sequence[tuple[int, int]] | None = None) -> None:
     """Compile the VAE decode for the given base resolutions (default: every trained one).
 
@@ -181,23 +184,32 @@ def compile_vae_decode(components: Any, device: int | str, bases: Sequence[tuple
     vae, dit = components.vae, components.dit
     visual_size = int(components.sr_params.visual_size[0])
     t_latent = (constants.TRAINED_NUM_FRAMES - 1) // constants.VAE_TEMPORAL_FACTOR + 1
-    dtype = next(vae.parameters(), torch.zeros(1, dtype=torch.bfloat16)).dtype
-    for base_h, base_w in bases if bases is not None else constants.RESOLUTIONS[visual_size]:
-        h, w = base_h // constants.VAE_SPATIAL_FACTOR, base_w // constants.VAE_SPATIAL_FACTOR
-        logger.info("Compiling VAE decode for base {}x{}: {} frames at {}x{} latent", base_h, base_w, t_latent, h, w)
-        # Exactly what the real path feeds the decoder: channels_last_3d under
-        # bf16 autocast — the compiled artifact asserts those strides.
-        spans = spatial_decode_spans(w, getattr(vae, "decode_spatial_splits", 1),
-                                    getattr(vae, "decode_spatial_overlap", 4))
-        for width in sorted({end - start for start, end in spans}):
-            z = torch.zeros(1, dit.in_visual_dim, t_latent, h, width, device=device, dtype=dtype)
-            z = z.to(memory_format=torch.channels_last_3d)
-            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                vae.decode(z)
+    weight = next(vae.parameters(), None)
+    dtype = weight.dtype if weight is not None else torch.bfloat16
+    offload = getattr(components, "offload", None) or NoOpOffload()
+    # K6 may already have staged the whole KVAE with offload.use("vae").
+    # BlockOffload binds its parameters on CUDA and disallows nested stages.
+    staged = offload.strategy == "block" and weight is not None and weight.is_cuda
+    with nullcontext() if staged else use_vae(offload, vae, "decoder"):
+        for base_h, base_w in bases if bases is not None else constants.RESOLUTIONS[visual_size]:
+            h, w = base_h // constants.VAE_SPATIAL_FACTOR, base_w // constants.VAE_SPATIAL_FACTOR
+            logger.info(
+                "Compiling VAE decode for base {}x{}: {} frames at {}x{} latent", base_h, base_w, t_latent, h, w
+            )
+            # Exactly what the real path feeds the decoder: channels_last_3d under
+            # bf16 autocast — the compiled artifact asserts those strides.
+            spans = spatial_decode_spans(
+                w, getattr(vae, "decode_spatial_splits", 1), getattr(vae, "decode_spatial_overlap", 4)
+            )
+            for width in sorted({end - start for start, end in spans}):
+                z = torch.zeros(1, dit.in_visual_dim, t_latent, h, width, device=device, dtype=dtype)
+                z = z.to(memory_format=torch.channels_last_3d)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    vae.decode(z)
     torch.cuda.empty_cache()
 
 
-def warmup_target_pass(  # noqa: PLR0913
+def warmup_target_pass(  # noqa: PLR0913, PLR0917
     components: Any,
     run_config: Any,
     source_hw: tuple[int, int],
@@ -237,7 +249,7 @@ def warmup_target_pass(  # noqa: PLR0913
     )
     if lu is not None and lq_video is not None:
         logger.info("Warmup: throwaway whole-clip vae.encode ({}x{})", *source_hw)
-        with torch.no_grad(), offload.use("vae"):
+        with torch.no_grad(), use_vae(offload, components.vae, "encoder"):
             encode_lq_video_to_lr_latent(lq_video, components.vae, run_config.device)
 
     if lu is not None:

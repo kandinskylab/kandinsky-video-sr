@@ -170,6 +170,18 @@ class SplittedRMSNorm(nn.Module):
     
     @split_compile
     def normalize(self, x: Tensor) -> Tensor:
+        # Inductor already fuses this expression in the compiled split backend.
+        # Keep its rounding behavior and PyTorch's autocast and autograd rules.
+        if (
+            not torch.compiler.is_compiling()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled("cuda")
+        ):
+            from .vae_fused_norm_kernel import launch_encoder_norm
+
+            return launch_encoder_norm(x, self.gamma, self.bias, self.eps, self.scale)
         normalized = F.normalize(x, dim=1, eps=self.eps) * self.scale
         normalized = normalized * self.gamma
         if self.bias is not None:

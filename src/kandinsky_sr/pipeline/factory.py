@@ -14,6 +14,7 @@ from kandinsky_sr.core.utils.offload import NoOpOffload, OffloadHandle
 from kandinsky_sr.pipeline.components import load_sr_components, resolve_cuda_device
 from kandinsky_sr.pipeline.config import SPLIT_VAE_BACKENDS, SRConfig, load_sr_config_yaml
 from kandinsky_sr.pipeline.sr_pipeline import Kandinsky6SRPipeline
+from kandinsky_sr.pipeline.vae_offload import register_vae
 
 
 def load_sr_pipeline(  # noqa: PLR0913
@@ -42,8 +43,9 @@ def load_sr_pipeline(  # noqa: PLR0913
     ``compile_vae_decode``) are the caller's choice, as in the ``kandy-sr`` CLI.
     The embedding application decides how SR modules are offloaded: pass an
     ``offload`` handle and the DiT / VAE / latent upscaler are registered on it
-    under the names the stages use (``"dit"``, ``"vae"``,
-    ``"latent_upscaler"``). Without one every module stays resident.
+    under the names the stages use. With module offload, torch and split KVAE use
+    ``vae_encoder`` and ``vae_decoder`` separately. Block offload and other VAEs keep ``vae``.
+    Without a handle every module stays resident.
     """
     sr_cfg = load_sr_config_yaml(config) if isinstance(config, (str, Path)) else config
     if not force and not sr_cfg.enabled:
@@ -100,7 +102,7 @@ def load_sr_pipeline(  # noqa: PLR0913
     components.vae.decode_spatial_splits = decode_spatial_splits
     components.vae.decode_spatial_overlap = sr_cfg.decode_spatial_overlap
     sr_offload.register("dit", components.dit)
-    sr_offload.register("vae", components.vae)
+    register_vae(sr_offload, components.vae)
     if components.latent_upscaler is not None:
         sr_offload.register("latent_upscaler", components.latent_upscaler)
 

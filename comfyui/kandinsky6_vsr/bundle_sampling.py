@@ -52,13 +52,14 @@ def read_bundle_sampling(transformer_dir):
     return settings
 
 
-def attach_bundle_sampling(model_patcher, weights_path):
-    """Read the settings of the bundle holding ``weights_path`` and keep them on the loaded DiT.
+def attach_bundle_sampling(model_patcher, weights_path, *, settings=None):
+    """Attach sampling settings to the DiT, reading them beside the weights if needed.
 
     Raises:
         ValueError: If the DiT's output head and the bundle's pi-Flow grid disagree.
     """
-    settings = read_bundle_sampling(Path(weights_path).parent)
+    if settings is None:
+        settings = read_bundle_sampling(Path(weights_path).parent)
     diffusion_model = model_patcher.model.diffusion_model
     if int(settings.get("n_grid", 1)) != int(diffusion_model.n_grid):
         raise ValueError(

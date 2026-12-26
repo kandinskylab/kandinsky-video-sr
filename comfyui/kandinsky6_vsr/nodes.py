@@ -8,11 +8,13 @@ latent and decode it, then blend the tiles with a Hann window.
 """
 
 import contextlib
+import importlib.util
 import os
 from pathlib import Path
 
 import comfy.model_management as mm
 import comfy.model_patcher
+import comfy.ops
 import comfy.utils
 import folder_paths
 import torch
@@ -20,6 +22,8 @@ import torch.nn.functional as F  # noqa: N812 - PyTorch convention
 import yaml
 
 from . import sampling
+from .bundle_sampling import attach_bundle_sampling, read_bundle_sampling
+from .gguf_weights import GGUFLinear, load_gguf_weights
 from .nabla import warmup as warmup_nabla
 from .runtime.core.algo.latent_upscaler import (
     latent_upscaler_for_scale,
@@ -41,11 +45,18 @@ from .runtime.pipeline.tile_grid import compute_tile_grid_even
 from .runtime.pipeline.upscale_utils import pre_upscale_video, resolve_scale_request
 from .runtime.pipeline.video_io import clip_to_aligned_frames, resample_to_target_fps
 from .sr_contract import ATTENTION_CONFIG, DIT_CONFIG, RESOLUTIONS, RUN_DEFAULTS, SR_COMMON, TARGET_RESOLUTIONS, VAE
-from .supported_model import is_sr_model
+from .supported_model import SR_IMAGE_MODEL, Kandinsky6SR, is_sr_model
 
 SR_MODEL_DIR = os.path.join(folder_paths.models_dir, "kandinsky6", "sr")
 SR_MODEL_FOLDER = "kandinsky6_sr"
 folder_paths.add_model_folder_path(SR_MODEL_FOLDER, SR_MODEL_DIR)
+
+# Use a private extension filter so Load Diffusion Model never offers GGUF files.
+_GGUF_FOLDER = "kandinsky6_sr_gguf"
+folder_paths.folder_names_and_paths[_GGUF_FOLDER] = (
+    folder_paths.get_folder_paths(SR_MODEL_FOLDER) + folder_paths.get_folder_paths("diffusion_models"),
+    {".gguf"},
+)
 
 CATEGORY = "Kandinsky6 SR"
 SPATIAL_FACTOR = int(VAE["spatial_factor"])
@@ -190,11 +201,47 @@ def _autocast(device):
     return contextlib.nullcontext()
 
 
+class _GGUFOps(comfy.ops.disable_weight_init):
+    Linear = GGUFLinear
+
+
+class Kandinsky6SRGGUFLoader:
+    @classmethod
+    def INPUT_TYPES(cls):  # noqa: N802 - ComfyUI node API
+        return {"required": {"gguf_name": (folder_paths.get_filename_list(_GGUF_FOLDER),)}}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "load_model"
+    CATEGORY = CATEGORY
+    DESCRIPTION = "Load a Kandinsky VSR Q8_0 DiT from a GGUF bundle with transformer and scheduler configs."
+
+    def load_model(self, gguf_name):
+        path = Path(folder_paths.get_full_path_or_raise(_GGUF_FOLDER, gguf_name))
+        transformer = path.parent / "transformer"
+        settings = read_bundle_sampling(transformer)
+        cfg = Kandinsky6SR({"image_model": SR_IMAGE_MODEL, "n_grid": settings.get("n_grid", 1)})
+        dtype = _weight_dtype(mm.get_torch_device())
+        cfg.set_inference_dtype(dtype, None)
+        cfg.custom_operations = _GGUFOps
+        model = cfg.get_model({}, device=torch.device("cpu"))
+        load_gguf_weights(model.diffusion_model, path, transformer, dtype)
+        model.requires_grad_(False).eval()
+        # Packed bytes must stay uint8 during transfers. Use a static patcher
+        # only for this DiT, leaving ComfyUI's global Dynamic VRAM policy intact.
+        patcher = comfy.model_patcher.ModelPatcher(
+            model, load_device=mm.get_torch_device(), offload_device=mm.unet_offload_device()
+        )
+        attach_bundle_sampling(patcher, path, settings=settings)
+        return (patcher,)
+
+
 class K6SRVAE:
     """KVAE of the Kandinsky6 SR stage under ComfyUI model management."""
 
-    def __init__(self, module, patcher):
-        self.module, self.patcher = module, patcher
+    def __init__(self, module, patcher, decoder_patcher=None):
+        self.module = module
+        self.patcher = patcher
+        self.decoder_patcher = patcher if decoder_patcher is None else decoder_patcher
 
     @property
     def scaling_factor(self):
@@ -217,7 +264,20 @@ class Kandinsky6SRVAELoader:
                     _list_kvae_checkpoints(),
                     {"tooltip": "SR Diffusers bundle: vae/diffusion_pytorch_model.safetensors with config.json."},
                 ),
-            }
+            },
+            "optional": {
+                "vae_backend": (
+                    ["eager", "split_eager"],
+                    {"default": "eager", "tooltip": "Split KVAE tiles spatially and requires Triton on CUDA."},
+                ),
+                "low_vram_conv": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Split eager only. Use smaller tiles and split large convolutions along time.",
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("K6_SR_VAE",)
@@ -225,7 +285,9 @@ class Kandinsky6SRVAELoader:
     FUNCTION = "load_vae"
     CATEGORY = CATEGORY
 
-    def load_vae(self, kvae_checkpoint):
+    def load_vae(self, kvae_checkpoint, vae_backend="eager", low_vram_conv=False):
+        if low_vram_conv and vae_backend != "split_eager":
+            raise ValueError("low_vram_conv requires vae_backend=split_eager.")
         path = _resolve_model_file(kvae_checkpoint, "KVAE checkpoint")
         from omegaconf import OmegaConf  # noqa: PLC0415 - imported with the codec
 
@@ -254,12 +316,27 @@ class Kandinsky6SRVAELoader:
             config = OmegaConf.load(str(config_path))
         encoder = config.encoder_params if "encoder_params" in config else config.model.encoder_params
         decoder = config.decoder_params if "decoder_params" in config else config.model.decoder_params
-        vae = CachedCausalVAE(encoder_conf=encoder, decoder_conf=decoder)
-        vae.init_from_ckpt(str(path))
         load_device = mm.vae_device()
+        if vae_backend == "split_eager":
+            from .runtime.core.components.split_vae import SplitEagerKVAE  # noqa: PLC0415 - optional codec
+
+            if torch.device(load_device).type == "cuda" and importlib.util.find_spec("triton") is None:
+                raise RuntimeError("split_eager requires Triton on CUDA. Install Triton or select eager.")
+            vae = SplitEagerKVAE(encoder, decoder, str(path), low_vram_conv=low_vram_conv)
+        elif vae_backend == "eager":
+            vae = CachedCausalVAE(encoder_conf=encoder, decoder_conf=decoder)
+            vae.init_from_ckpt(str(path))
+        else:
+            raise ValueError(f"Unknown KVAE backend {vae_backend!r}.")
         vae = vae.eval().requires_grad_(False).to(dtype=_weight_dtype(load_device))
         vae.config = config
-        return (K6SRVAE(vae, _patcher(vae, load_device, mm.vae_offload_device())),)
+        offload_device = mm.vae_offload_device()
+        if vae_backend == "split_eager":
+            # Never register the parent as well. Each weight must have just one owner.
+            encoder = _patcher(vae.vae.encoder, load_device, offload_device)
+            decoder = _patcher(vae.vae.decoder, load_device, offload_device)
+            return (K6SRVAE(vae, encoder, decoder),)
+        return (K6SRVAE(vae, _patcher(vae, load_device, offload_device)),)
 
 
 class Kandinsky6LatentUpscalerLoader:
@@ -364,10 +441,38 @@ def _memory_required(frames, scale_hw, tiles_batch_size):
 class _SRRun:
     """One tiled SR run: ComfyUI loads each model before the stage that needs it."""
 
-    def __init__(self, sr_model, sr_vae, upscaler, memory, progress):
+    def __init__(self, sr_model, sr_vae, upscaler, memory, progress, *, module_offload=False):  # noqa: PLR0913
         self.sr_model, self.sr_vae, self.upscaler = sr_model, sr_vae, upscaler
         self.memory, self.progress = memory, progress
         self.device = sr_model.load_device
+        self.module_offload = module_offload
+        if module_offload:
+            if not hasattr(mm, "unload_model_and_clones"):
+                raise RuntimeError("Update ComfyUI for selective module offload or disable module_offload.")
+            # A previous node or run may have left these models resident.
+            patchers = [sr_model, sr_vae.patcher]
+            if sr_vae.decoder_patcher is not sr_vae.patcher:
+                patchers.append(sr_vae.decoder_patcher)
+            if upscaler is not None:
+                patchers.append(upscaler.patcher)
+            if any(torch.device(p.offload_device).type != "cpu" for p in patchers):
+                raise ValueError("module_offload requires CPU offloading. Disable --highvram and --gpu-only.")
+            for patcher in patchers:
+                if patcher.loaded_size() > 0:
+                    self._offload(patcher)
+
+    @staticmethod
+    def _offload(patcher):
+        mm.unload_model_and_clones(patcher, unload_additional_models=False)
+
+    @contextlib.contextmanager
+    def stage(self, patcher):
+        """Keep loading in the native samplers. Release only this SR stage on exit."""
+        try:
+            yield
+        finally:
+            if self.module_offload:
+                self._offload(patcher)
 
     def _load(self, patcher, stage):
         mm.load_models_gpu([patcher], memory_required=self.memory[stage])
@@ -406,7 +511,7 @@ class _SRRun:
 
     def decode(self, latent, batch):
         """Canonical ``vae_decode``: scaled ``(N, h, w, C)`` -> ``batch`` ``[3, T, H, W]`` uint8 tiles."""
-        self._load(self.sr_vae.patcher, "vae")
+        self._load(self.sr_vae.decoder_patcher, "vae")
         vae = self.sr_vae.module
         with _autocast(self.device):
             latents = latent.reshape(batch, -1, *latent.shape[1:]) / self.sr_vae.scaling_factor
@@ -430,15 +535,20 @@ class _SRRun:
         for start in range(0, len(tile_inputs), tiles_batch_size):
             mm.throw_exception_if_processing_interrupted()
             chunk = tile_inputs[start : start + tiles_batch_size]
-            lq_latent = prepare(chunk).to(device=self.device, dtype=dtype)
+            with self.stage((self.upscaler or self.sr_vae).patcher):
+                lq_latent = prepare(chunk).to(device=self.device, dtype=dtype)
             initial = sampling.degraded_start(
                 lq_latent,
                 seed=seed + start,
                 noise_scale=float(settings["lq_noise_scale"]),
                 noise_type=str(settings["lq_noise_type"]),
             )
-            latent = sampling.sample(self.sr_model, initial, len(chunk), num_steps, self.progress, self.memory["dit"])
-            outputs.extend(sample.float().cpu() for sample in self.decode(latent, len(chunk)))
+            with self.stage(self.sr_model):
+                latent = sampling.sample(
+                    self.sr_model, initial, len(chunk), num_steps, self.progress, self.memory["dit"]
+                )
+            with self.stage(self.sr_vae.decoder_patcher):
+                outputs.extend(sample.float().cpu() for sample in self.decode(latent, len(chunk)))
         return outputs
 
 
@@ -466,7 +576,7 @@ class Kandinsky6VSRUpscale:
     def INPUT_TYPES(cls):  # noqa: N802 - ComfyUI node API
         return {
             "required": {
-                "sr_model": ("MODEL", {"tooltip": "SR DiT from Load Diffusion Model."}),
+                "sr_model": ("MODEL", {"tooltip": "SR DiT from Load Diffusion Model or Kandinsky6 SR GGUF Loader."}),
                 "sr_vae": ("K6_SR_VAE",),
                 "images": ("IMAGE",),
                 "seed": (
@@ -507,11 +617,18 @@ class Kandinsky6VSRUpscale:
                 "use_nabla": (
                     "BOOLEAN",
                     {
-                        "default": False,
+                        "default": True,
                         "tooltip": (
                             "Enable sparse NABLA attention (compiles kernels on first use). "
                             "Off uses ComfyUI's selected attention backend without NABLA warmup."
                         ),
+                    },
+                ),
+                "module_offload": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Move each SR model back to CPU after use. Saves VRAM at the cost of transfers.",
                     },
                 ),
             },
@@ -540,7 +657,8 @@ class Kandinsky6VSRUpscale:
         target_resolution="none",
         latent_upscaler=None,
         audio=None,
-        use_nabla=False,
+        use_nabla=True,
+        module_offload=False,
     ):
         if scale not in _SCALES:
             raise ValueError(f"Unknown SR scale {scale!r}.")
@@ -564,7 +682,7 @@ class Kandinsky6VSRUpscale:
         frames, _, height, width = video.shape
         memory = _memory_required(frames, (height, width), tiles_batch_size)
         bar = comfy.utils.ProgressBar(1)
-        run = _SRRun(sr_model, sr_vae, upscaler, memory, bar.update)
+        run = _SRRun(sr_model, sr_vae, upscaler, memory, bar.update, module_offload=module_offload)
 
         if upscaler is not None:
             padding = source_padding(
@@ -572,7 +690,8 @@ class Kandinsky6VSRUpscale:
             )
             video = padding.apply_to_video(video)
             height, width = video.shape[-2:]
-            lr_latent = run.encode_video(video)
+            with run.stage(sr_vae.patcher):
+                lr_latent = run.encode_video(video)
             _, _, pixel_grid = _tile_geometry(height, width, tiling_scale, overlap)
             tile_inputs = extract_all_tiles(lr_latent, _latent_grid(pixel_grid))
             prepare = run.upscale_tiles
@@ -604,11 +723,13 @@ class Kandinsky6VSRUpscale:
 
 
 NODE_CLASS_MAPPINGS = {
+    "Kandinsky6SRGGUFLoader": Kandinsky6SRGGUFLoader,
     "Kandinsky6SRVAELoader": Kandinsky6SRVAELoader,
     "Kandinsky6LatentUpscalerLoader": Kandinsky6LatentUpscalerLoader,
     "Kandinsky6VSRUpscale": Kandinsky6VSRUpscale,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "Kandinsky6SRGGUFLoader": "Kandinsky6 SR GGUF Loader",
     "Kandinsky6SRVAELoader": "Kandinsky6 SR VAE Loader",
     "Kandinsky6LatentUpscalerLoader": "Kandinsky6 SR Latent Upscaler Loader",
     "Kandinsky6VSRUpscale": "Kandinsky6 SR Upscale",

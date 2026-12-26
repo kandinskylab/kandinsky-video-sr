@@ -36,23 +36,29 @@ def _fused_norm(X, G, B, Y, Z, O,
     if HAS_BIAS:
         bias = tl.load(B + c, c < C, other=0).to(tl.float32)
         norm = (norm + bias[None, :]).to(dtype).to(tl.float32)
-    if ST > 1 and T > 1:
-        zt = tl.where(it == 0, 0, (it - 1) * (ST - 1) // (T - 1) + 1)
-    else:
-        zt = tl.full((BLOCK_P,), 0, tl.int32)
-    zy, zx = (iy + OY) * SH // FH, (ix + OX) * SW // FW
-    yo = batch * YN + zt * YT + zy * YH + zx * YW
-    zo = batch * ZN + zt * ZT + zy * ZH + zx * ZW
-    scale = tl.load(Y + yo[:, None] + c[None, :] * YC, mask, other=0).to(tl.float32)
-    shift = tl.load(Z + zo[:, None] + c[None, :] * ZC, mask, other=0).to(tl.float32)
-    norm = (norm * scale).to(dtype).to(tl.float32)
-    norm = (norm + shift).to(dtype).to(tl.float32)
+    # Only the decoder conditions the normalized features on latents.
+    if Y is not None:
+        if ST > 1 and T > 1:
+            zt = tl.where(it == 0, 0, (it - 1) * (ST - 1) // (T - 1) + 1)
+        else:
+            zt = tl.full((BLOCK_P,), 0, tl.int32)
+        zy, zx = (iy + OY) * SH // FH, (ix + OX) * SW // FW
+        yo = batch * YN + zt * YT + zy * YH + zx * YW
+        zo = batch * ZN + zt * ZT + zy * ZH + zx * ZW
+        scale = tl.load(Y + yo[:, None] + c[None, :] * YC, mask, other=0).to(tl.float32)
+        shift = tl.load(Z + zo[:, None] + c[None, :] * ZC, mask, other=0).to(tl.float32)
+        norm = (norm * scale).to(dtype).to(tl.float32)
+        norm = (norm + shift).to(dtype).to(tl.float32)
     if ACTIVATION != 0:
         sigmoid = 1.0 / (1.0 + tl.exp(-norm))
         if ACTIVATION == 2:
             sigmoid = sigmoid.to(dtype).to(tl.float32)
         norm = norm * sigmoid
     tl.store(O + p[:, None] * C + c[None, :], norm, mask)
+
+
+def launch_encoder_norm(x, gamma, bias, eps, scale):
+    return launch_fused_norm(x, gamma, bias, None, None, (0, 0), x.shape[-2:], eps, scale, "silu")
 
 
 def launch_fused_norm(x, gamma, bias, projected_y, projected_b, origin, full_hw,
@@ -62,11 +68,15 @@ def launch_fused_norm(x, gamma, bias, projected_y, projected_b, origin, full_hw,
                          memory_format=torch.channels_last_3d)
     block_c = triton.next_power_of_2(c)
     block_p = min(32, max(1, 2048 // block_c))
+    # Triton specializes away all modulation and its indexing for the encoder.
+    y_shape = projected_y.shape[-3:] if projected_y is not None else (0, 0, 0)
+    y_stride = projected_y.stride() if projected_y is not None else (0,) * 5
+    b_stride = projected_b.stride() if projected_b is not None else (0,) * 5
     with torch.cuda.device(x.device):
         _fused_norm[(triton.cdiv(n * t * h * w, block_p),)](
             x, gamma, gamma if bias is None else bias, projected_y, projected_b, output,
-            c, t, h, w, *projected_y.shape[-3:], *origin, *full_hw,
-            *x.stride(), *projected_y.stride(), *projected_b.stride(),
+            c, t, h, w, *y_shape, *origin, *full_hw,
+            *x.stride(), *y_stride, *b_stride,
             n * t * h * w, eps, scale, bias is not None,
             0 if activation == "none" else (1 if activation == "silu" else 2),
             block_p, block_c, num_warps=4, enable_fp_fusion=False)

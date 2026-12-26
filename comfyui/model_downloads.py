@@ -17,18 +17,27 @@ _MODEL_DIRS = {"diffusion_models", "text_encoders", "vae", "audio_vae"}
 _MIN_HF_URL_PARTS = 5  # owner/repo/resolve/main/file
 
 
-def model_plan(workflows: Path) -> list[dict[str, str]]:
+def model_plan(workflows: Path, variant: str = "diffusers") -> list[dict[str, str]]:
     entries = {}
     for workflow in sorted(workflows.glob("*.json")):
         graph = json.loads(workflow.read_text(encoding="utf-8"))
+        if graph.get("extra", {}).get("kandinsky6_variant", "diffusers") != variant:
+            continue
         for node in graph["nodes"]:
+            props = node.get("properties", {})
+            weights = props.get("models", [])
+            configs = props.get("kandinsky6_required_files", [])
+            if configs and len(weights) != 1:
+                raise ValueError("Each set of packaged configs must belong to one weight file")
             for field in ("models", "kandinsky6_required_files"):
-                for item in node.get("properties", {}).get(field, []):
+                for item in props.get(field, []):
+                    weight = item if field == "models" else weights[0]
                     name = PurePosixPath(item["name"])
                     url = urlsplit(item["url"])
                     parts = url.path.strip("/").split("/")
                     if (
                         item["directory"] not in _MODEL_DIRS
+                        or item["directory"] != weight["directory"]
                         or name.is_absolute()
                         or ".." in name.parts
                         or "\\" in item["name"]
@@ -42,7 +51,13 @@ def model_plan(workflows: Path) -> list[dict[str, str]]:
                     ):
                         raise ValueError("Invalid packaged model manifest")
                     key = item["directory"] + "/" + item["name"]
-                    entry = {**item, "repo_id": "/".join(parts[:2]), "filename": "/".join(parts[4:])}
+                    entry = {
+                        **item,
+                        "repo_id": "/".join(parts[:2]),
+                        "filename": "/".join(parts[4:]),
+                        "weight_name": weight["name"],
+                        "loader": node["type"],
+                    }
                     if key in entries and entries[key] != entry:
                         raise ValueError("Conflicting packaged model destinations")
                     entries[key] = entry
@@ -51,19 +66,30 @@ def model_plan(workflows: Path) -> list[dict[str, str]]:
     return list(entries.values())
 
 
+def _model_root(entry, models_root, extra_roots):
+    """Resolve each loader's configs relative to the first weight file ComfyUI will load."""
+    default = models_root / entry["directory"]
+    roots = extra_roots.get(entry["directory"], [])
+    if entry["loader"].startswith("Kandinsky6"):
+        # The custom loaders search the legacy SR folder before diffusion_models.
+        roots = [*extra_roots.get("kandinsky6_sr", []), *roots]
+    for root in (*roots, default):
+        if (Path(root) / entry["weight_name"]).is_file():
+            return Path(root)
+    return default
+
+
 def existing_model(entry, models_root, extra_roots):
-    roots = [models_root / entry["directory"], *extra_roots.get(entry["directory"], [])]
-    for root in roots:
-        candidate = Path(root) / entry["name"]
-        if candidate.is_file() and candidate.stat().st_size > 0:
-            return candidate
+    candidate = _model_root(entry, models_root, extra_roots) / entry["name"]
+    if candidate.is_file() and candidate.stat().st_size > 0:
+        return candidate
     return None
 
 
 def download_model(entry, models_root, extra_roots):
     if existing_model(entry, models_root, extra_roots) is not None:
         return "reused"
-    category = models_root / entry["directory"]
+    category = _model_root(entry, models_root, extra_roots)
     destination = category / entry["name"]
     if not destination.parent.resolve().is_relative_to(category.resolve()):
         raise ValueError("Incomplete model bundle points outside its configured folder")
@@ -89,13 +115,20 @@ def download_error(error):
         return "Hugging Face access required. Run hf auth login on this server, then retry."
     if isinstance(error, OSError) and error.errno == errno.ENOSPC:
         return "Not enough free disk space on the ComfyUI server."
-    if isinstance(error, PermissionError):
-        return "Cannot write to the ComfyUI models folder. Check folder permissions."
+    if isinstance(error, PermissionError) or (isinstance(error, OSError) and error.errno == errno.EROFS):
+        return "Cannot write to the selected model folder. Check permissions or install the full bundle manually."
     return "Download failed. Check the ComfyUI console and retry; partial downloads can resume."
 
 
 def register_routes(routes, package_id, workflows, models_root, extra_roots):
-    plan = model_plan(workflows)
+    plans = {variant: model_plan(workflows, variant) for variant in ("diffusers", "gguf")}
+
+    def selected_plan(request):
+        variant = request.query.get("variant", "diffusers")
+        if variant not in plans:
+            raise web.HTTPBadRequest(text="Unknown Kandinsky6 SR model variant.")
+        return plans[variant]
+
     lock = asyncio.Lock()
 
     @routes.get(f"/{package_id}/models")
@@ -107,7 +140,7 @@ def register_routes(routes, package_id, workflows, models_root, extra_roots):
                         "path": item["directory"] + "/" + item["name"],
                         "ready": existing_model(item, models_root, extra_roots) is not None,
                     }
-                    for item in plan
+                    for item in selected_plan(request)
                 ],
             }
         )
@@ -122,6 +155,7 @@ def register_routes(routes, package_id, workflows, models_root, extra_roots):
             raise web.HTTPBadRequest(text="Invalid JSON confirmation.") from error
         if payload != {"confirm": True}:
             raise web.HTTPBadRequest(text="Explicit download confirmation is required.")
+        plan = selected_plan(request)
         if lock.locked():
             raise web.HTTPConflict(text="A download is already running for this package.")
         async with lock:

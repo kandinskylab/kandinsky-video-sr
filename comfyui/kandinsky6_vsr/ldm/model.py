@@ -30,6 +30,7 @@ from comfy.ldm.kandinsky5.model import (
 )
 from torch import nn
 
+from ..gguf_weights import GGUFLinear
 from ..nabla import attention as nabla_attention
 from ..nabla import fractal_flatten_batch, fractal_flatten_grid, fractal_unflatten_batch
 from ..sr_contract import ATTENTION_CONFIG, DIT_CONFIG, SR_COMMON
@@ -53,6 +54,8 @@ def _cast_bias_weight_fp32(layer, x):
 
 def _linear_fp32(layer, x):
     """Run a Comfy-managed Linear in fp32 without bypassing weight patches."""
+    if isinstance(layer, GGUFLinear):
+        return layer(x.float())
     with _cast_bias_weight_fp32(layer, x) as (weight, bias):
         return F.linear(x.float(), weight, bias)
 
